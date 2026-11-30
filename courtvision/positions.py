@@ -4,10 +4,21 @@
    homography. Boxes that land off the court (bench, coaches, fans) are dropped.
 2. ``relink``: a track that ends is joined to one that starts soon after, on the same team,
    never on screen together, and reachable at running speed. This mends breaks from occlusions
-   in the paint, missed detections and camera cuts (the tracker restarts ids at a cut).
-3. ``smooth``: per player, a 5-frame median removes foot-point spikes (a box cut off by another
-   player), short gaps are interpolated, a moving average takes out jitter, and speed comes from
-   the smoothed path.
+   in the paint, missed detections and camera cuts (the tracker restarts ids at a cut). The links
+   are chosen together over the whole clip (an optimal assignment that looks ahead and back),
+   not one at a time, so an early cheap link can't steal a track that fits a later one better.
+3. ``basketball_limits``: ids seen for under ``min_track_s`` after relinking are dropped (one- or
+   two-frame ghosts), and a team never has more than five players in a frame: extra boxes go to
+   the shortest-lived ids (a fan, a coach or a mis-coloured player).
+4. ``smooth``: per player, either
+   * ``rts`` (default, offline): a constant-velocity Kalman filter with a Rauch-Tung-Striebel
+     backward pass, the optimal smoother for that motion model. Foot-point spikes are rejected by
+     a chi-square gate on the innovation, the velocity is capped at a human sprint
+     (``max_speed_mps``), short gaps are bridged by the motion model and long ones split the path.
+     Unlike a moving average it is unbiased at the start and end of a track.
+   * ``kalman``: the same filter forward only, for live use (no look-ahead, so a little noisier).
+   * ``moving_average``: the earlier 5-frame median + moving average.
+   Paths are also split at camera cuts, so a jump in the mapping is never smoothed into a run.
 
 Table, one row per player per frame:
 
@@ -19,6 +30,7 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
+from scipy.optimize import linear_sum_assignment
 
 from .court import CourtSpec, apply_h
 
@@ -62,9 +74,18 @@ def relink(pos: pd.DataFrame, team_of: dict[int, int], fps: float, max_gap_s: fl
             if dist <= reach:
                 cands.append((dist / reach + gap / (max_gap_s * fps), a, b))
     nxt, prv = {}, {}
-    for _, a, b in sorted(cands):
-        if a not in nxt and b not in prv:
-            nxt[a], prv[b] = b, a
+    if cands:
+        # Maximum-weight matching: as many links as possible, then the cheapest set. Every allowed
+        # link has cost < 2, so cost - 10 is always worth taking; disallowed pairs stay at 0.
+        heads = sorted({a for _, a, _ in cands})
+        tails = sorted({b for _, _, b in cands})
+        hi, ti = {a: i for i, a in enumerate(heads)}, {b: j for j, b in enumerate(tails)}
+        W = np.zeros((len(heads), len(tails)))
+        for c, a, b in cands:
+            W[hi[a], ti[b]] = c - 10.0
+        for i, j in zip(*linear_sum_assignment(W)):
+            if W[i, j] < 0:
+                nxt[heads[i]], prv[tails[j]] = tails[j], heads[i]
     remap = {}
     for tid in prv:
         root = tid
@@ -74,38 +95,143 @@ def relink(pos: pd.DataFrame, team_of: dict[int, int], fps: float, max_gap_s: fl
     return remap
 
 
-def smooth(pos: pd.DataFrame, fps: float, window_s: float = 0.3, max_fill_s: float = 0.5) -> pd.DataFrame:
-    """Per player_id: de-spike, fill short gaps, smooth, and add speed (m/s)."""
+def _segments(frames: np.ndarray, observed: np.ndarray, limit: int, cuts: np.ndarray) -> np.ndarray:
+    """Segment id per frame: a new one after a gap longer than limit frames or at a cut."""
+    gap_id = np.cumsum(observed)
+    gap_len = pd.Series(~observed).groupby(gap_id).transform("sum").to_numpy()
+    long_gap = (~observed) & (gap_len > limit)
+    new = np.zeros(len(frames), bool)
+    new[1:] = (long_gap[1:] != long_gap[:-1]) | np.isin(frames[1:], cuts)
+    seg = np.cumsum(new)
+    seg[long_gap] = -1
+    return seg
+
+
+def kalman_path(z: np.ndarray, fps: float, accel_sigma: float = 4.0, meas_sigma: float = 0.3,
+                gate: float = 16.0, max_speed_mps: float = 11.0, backward: bool = True,
+                max_rejects: int = 5) -> np.ndarray:
+    """(N, 4) x, y, vx, vy for one path z (N, 2) with NaN for missing frames.
+
+    Constant-velocity model with white-noise acceleration (accel_sigma m/s^2), measurement noise
+    meas_sigma m. A measurement whose squared Mahalanobis distance exceeds gate (chi-square, 2
+    dof; 16 is p < 0.0004) is skipped as a spike, unless max_rejects in a row say the player
+    really is there. backward=True adds the Rauch-Tung-Striebel pass."""
+    n, dt = len(z), 1.0 / fps
+    F = np.eye(4)
+    F[0, 2] = F[1, 3] = dt
+    q = accel_sigma ** 2
+    Q1 = q * np.array([[dt ** 4 / 4, dt ** 3 / 2], [dt ** 3 / 2, dt ** 2]])
+    Q = np.zeros((4, 4))
+    Q[np.ix_([0, 2], [0, 2])] = Q1
+    Q[np.ix_([1, 3], [1, 3])] = Q1
+    Hm = np.zeros((2, 4))
+    Hm[0, 0] = Hm[1, 1] = 1
+    R = meas_sigma ** 2 * np.eye(2)
+    xs, Ps, xp, Pp = np.zeros((n, 4)), np.zeros((n, 4, 4)), np.zeros((n, 4)), np.zeros((n, 4, 4))
+    first = int(np.flatnonzero(~np.isnan(z[:, 0]))[0])
+    x = np.r_[z[first], 0.0, 0.0]
+    P = np.diag([meas_sigma ** 2, meas_sigma ** 2, 9.0, 9.0])
+    rejects = 0
+    for t in range(n):
+        if t > 0:
+            x, P = F @ x, F @ P @ F.T + Q
+        xp[t], Pp[t] = x, P
+        if not np.isnan(z[t, 0]) and t >= first:
+            y = z[t] - Hm @ x
+            S = Hm @ P @ Hm.T + R
+            d2 = float(y @ np.linalg.solve(S, y))
+            if d2 <= gate or rejects >= max_rejects or t == first:
+                K = P @ Hm.T @ np.linalg.inv(S)
+                x, P = x + K @ y, (np.eye(4) - K @ Hm) @ P
+                rejects = 0
+            else:
+                rejects += 1
+        sp = np.hypot(x[2], x[3])
+        if sp > max_speed_mps:               # nobody runs faster: project onto the limit
+            x = x.copy()
+            x[2:] *= max_speed_mps / sp
+        xs[t], Ps[t] = x, P
+    if not backward or n < 2:
+        return xs
+    out = xs.copy()
+    for t in range(n - 2, -1, -1):
+        C = Ps[t] @ F.T @ np.linalg.pinv(Pp[t + 1])
+        out[t] = xs[t] + C @ (out[t + 1] - xp[t + 1])
+        Ps[t] = Ps[t] + C @ (Ps[t + 1] - Pp[t + 1]) @ C.T
+        sp = np.hypot(out[t, 2], out[t, 3])
+        if sp > max_speed_mps:
+            out[t, 2:] *= max_speed_mps / sp
+    return out
+
+
+def smooth(pos: pd.DataFrame, fps: float, window_s: float = 0.3, max_fill_s: float = 0.5,
+           method: str = "rts", cuts: Optional[list[int]] = None, max_speed_mps: float = 11.0,
+           accel_sigma: float = 4.0, meas_sigma: float = 0.3) -> pd.DataFrame:
+    """Per player_id: de-spike, fill short gaps, smooth, and add speed (m/s). method: rts,
+    kalman (forward only, for live use) or moving_average."""
     limit = max(1, int(round(max_fill_s * fps)))
     win = max(3, int(round(window_s * fps)) | 1)
+    cut_arr = np.asarray(sorted(cuts or []), int)
     parts = []
     for pid, g in pos.groupby("player_id"):
         g = g.groupby("frame")[["x_m", "y_m"]].mean()  # a relinked id can have two boxes at a seam
         frames = np.arange(g.index.min(), g.index.max() + 1)
         raw = g.reindex(frames)
         observed = raw.x_m.notna().to_numpy()
-        med = raw.rolling(5, center=True, min_periods=1).median().where(raw.notna())
-        filled = med.interpolate(limit_area="inside")
-        gap_id = np.cumsum(observed)                       # frames since the last observation
-        gap_len = pd.Series(~observed).groupby(gap_id).transform("sum").to_numpy()
-        filled.loc[(~observed) & (gap_len > limit)] = np.nan   # long gaps stay empty
-        sm = filled.rolling(win, center=True, min_periods=1).mean().where(filled.notna())
-        vx = np.gradient(sm.x_m.to_numpy()) * fps if len(sm) > 1 else np.zeros(len(sm))
-        vy = np.gradient(sm.y_m.to_numpy()) * fps if len(sm) > 1 else np.zeros(len(sm))
-        out = pd.DataFrame({"frame": frames, "player_id": pid, "x_m": sm.x_m.to_numpy(), "y_m": sm.y_m.to_numpy(),
+        seg = _segments(frames, observed, limit, cut_arr)
+        sm = np.full((len(frames), 2), np.nan)
+        vel = np.full((len(frames), 2), np.nan)
+        for s_id in np.unique(seg[seg >= 0]):
+            i = np.flatnonzero(seg == s_id)
+            z = raw.to_numpy(float)[i]
+            if np.isnan(z[:, 0]).all():
+                continue
+            if method == "moving_average":
+                r = pd.DataFrame(z)
+                med = r.rolling(5, center=True, min_periods=1).median().where(r.notna())
+                m = med.interpolate(limit_area="inside").rolling(win, center=True, min_periods=1).mean().to_numpy()
+                sm[i] = m
+                vel[i] = np.gradient(m, axis=0) * fps if len(i) > 1 else 0.0
+            else:
+                k = kalman_path(z, fps, accel_sigma, meas_sigma, max_speed_mps=max_speed_mps,
+                                backward=(method == "rts"))
+                obs = np.flatnonzero(~np.isnan(z[:, 0]))
+                inside = (np.arange(len(i)) >= obs[0]) & (np.arange(len(i)) <= obs[-1])
+                sm[i[inside]], vel[i[inside]] = k[inside, :2], k[inside, 2:]
+        out = pd.DataFrame({"frame": frames, "player_id": pid, "x_m": sm[:, 0], "y_m": sm[:, 1],
                             "raw_x_m": raw.x_m.to_numpy(), "raw_y_m": raw.y_m.to_numpy(),
-                            "speed_mps": np.hypot(vx, vy), "observed": observed})
+                            "speed_mps": np.hypot(vel[:, 0], vel[:, 1]), "observed": observed})
         parts.append(out[out.x_m.notna()])
     cols = ["frame", "player_id", "x_m", "y_m", "raw_x_m", "raw_y_m", "speed_mps", "observed"]
     return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=cols)
 
 
+def basketball_limits(pos: pd.DataFrame, team_of: dict[int, int], fps: float, min_track_s: float = 0.25,
+                      max_per_team: int = 5) -> pd.DataFrame:
+    """Drop ids seen for under min_track_s, then keep at most max_per_team players per team per
+    frame (the longest-lived ids win)."""
+    if pos.empty:
+        return pos
+    life = pos.groupby("player_id").frame.nunique()
+    pos = pos[pos.player_id.map(life) >= max(1, int(round(min_track_s * fps)))]
+    if pos.empty or not max_per_team:
+        return pos
+    pos = pos.assign(_team=pos.player_id.map(lambda p: team_of.get(p, -1)), _life=pos.player_id.map(life))
+    ids = pos.drop_duplicates(["frame", "player_id"]).sort_values(["_life", "player_id"], ascending=[False, True])
+    ids = ids.assign(_rank=ids.groupby(["frame", "_team"]).cumcount())[["frame", "player_id", "_rank"]]
+    pos = pos.merge(ids, on=["frame", "player_id"], how="left").set_axis(pos.index)
+    keep = (pos._team < 0) | (pos._rank < max_per_team)
+    return pos[keep].drop(columns=["_team", "_life", "_rank"])
+
+
 def player_positions(tracks: pd.DataFrame, homographies: list, court: CourtSpec, team_of: dict[int, int],
-                     fps: float, cfg) -> tuple[pd.DataFrame, dict[int, int]]:
-    """project -> relink -> smooth. Returns (positions table with team, track remap)."""
+                     fps: float, cfg, cuts: Optional[list[int]] = None) -> tuple[pd.DataFrame, dict[int, int]]:
+    """project -> relink -> basketball limits -> smooth. Returns (positions table with team, track remap)."""
     pos = project(tracks, homographies, court)
     remap = relink(pos, team_of, fps, cfg.relink_max_gap_s, cfg.relink_max_speed_mps)
     pos = pos.assign(player_id=pos.track_id.map(lambda t: remap.get(t, t)) if len(pos) else [])
-    out = smooth(pos, fps, cfg.smooth_window_s, cfg.max_fill_s)
+    pos = basketball_limits(pos, team_of, fps, cfg.min_track_s, cfg.max_players_per_team)
+    out = smooth(pos, fps, cfg.smooth_window_s, cfg.max_fill_s, cfg.smoother, cuts, cfg.max_speed_mps,
+                 cfg.accel_sigma, cfg.meas_sigma)
     out["team"] = out.player_id.map(team_of)
     return out, remap

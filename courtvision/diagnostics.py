@@ -19,6 +19,7 @@ def frame_table(n: int, calib: list[dict], dets: pd.DataFrame, positions: pd.Dat
         "n_keypoints": cal.n_kp.to_numpy()[:n],
         "fit_rejected": cal.get("kp_rejected", pd.Series(False, index=cal.index)).to_numpy(bool)[:n],
         "fit_mirrored": cal.get("mirrored", pd.Series(False, index=cal.index)).to_numpy(bool)[:n],
+        "h_jump_rejected": cal.get("h_jump_rejected", pd.Series(False, index=cal.index)).fillna(False).to_numpy(bool)[:n],
         "players_detected": count(dets[dets.role == "player"]),
         "players_placed": count(positions) if len(positions) else np.zeros(n, int),
         "ball_detected": ball.detected.to_numpy() if len(ball) else np.zeros(n, bool),
@@ -36,6 +37,7 @@ def summarize(frames: pd.DataFrame, tracks: pd.DataFrame, remap: dict, cuts: lis
                   "from_keypoints_share": round(float(frames.court_source.isin(["keypoints", "fused"]).mean()), 3),
                   "keypoints_per_frame": round(float(frames.n_keypoints.mean()), 2),
                   "rejected_fits": int(frames.fit_rejected.sum()), "mirrored_fits": int(frames.fit_mirrored.sum()),
+                  "mapping_jumps_replaced": int(frames.h_jump_rejected.sum()),
                   "cuts": len(cuts)},
         "players": {"detected_per_frame": round(float(frames.players_detected.mean()), 2),
                     "placed_per_frame": round(float(frames.players_placed.mean()), 2),
@@ -54,10 +56,14 @@ def report(s: dict) -> str:
         f"{s['frames']} frames, {s['duration_s']} s at {s['fps']} fps",
         f"court    mapped {pct(c['mapped_share'])} of frames ({pct(c['from_keypoints_share'])} from keypoints, "
         f"the rest carried by camera motion); {c['keypoints_per_frame']} keypoints per frame; "
-        f"{c['rejected_fits']} keypoint fits rejected ({c['mirrored_fits']} mirror images); {c['cuts']} cuts",
+        f"{c['rejected_fits']} keypoint fits rejected ({c['mirrored_fits']} mirror images); "
+        f"{c.get('mapping_jumps_replaced', 0)} mapping jumps replaced; {c['cuts']} cuts",
         f"players  {p['detected_per_frame']} detected and {p['placed_per_frame']} placed on the court per frame; "
         f"{p['tracks']} tracks ({p['relinked']} re-linked), {pct(p['tracks_under_1s_share'])} shorter than 1 s",
         f"ball     detected in {pct(b['detected_share'])} of frames, placed on the court in {pct(b['placed_share'])}",
         f"dataset  {d.get('players_per_sample', 0)} players per sample, all ten in {pct(d.get('all_players_share', 0))}, "
         f"ball in {pct(d.get('ball_share', 0))}  {d.get('ball_sources', {})}",
-    ])
+    ] + ([f"events   {e.get('possession_changes', 0)} possession changes, {e.get('shots', 0)} shots reaching the rim, "
+          f"{e.get('makes', 0)} made ({e.get('makes_confirmed', 0)} confirmed by the other team's inbound, "
+          f"{e.get('replay_suspects', 0)} likely replays); team switches split: {p.get('team_switch_splits', 0)}"]
+         if (e := s.get("events")) is not None else []))

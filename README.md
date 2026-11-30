@@ -7,21 +7,41 @@ on-court player and the ball, ten times a second.
 broadcast video ─► detect players, referees, ball, hoop (every frame)
                 ─► court keypoints ─► image-to-court mapping, carried through pans by camera motion
                 ─► track ids (camera-compensated, restarted at cuts) ─► teams by jersey colour
-                ─► player court positions (relinked, smoothed) ─► ball court position
-                ─► resample to 10 Hz ─► tracking.parquet
+                ─► player court positions (relinked, Kalman/RTS-smoothed, 5 a team) ─► ball court position
+                ─► possession changes, shots and makes ─► resample to 10 Hz, speed and acceleration
+                ─► tracking.parquet, tracking_wide.csv, events.csv
 ```
 
 | Column | |
 |---|---|
 | `sample`, `time_s`, `frame` | sample number, time on the 10 Hz clock, nearest video frame |
 | `object`, `id`, `team` | `player` (player id, team) or `ball` (id -1) |
-| `x_m`, `y_m`, `speed_mps` | court position (x along the sideline 0 to 28.65 m, y across 0 to 15.24 m), speed |
+| `x_m`, `y_m` | court position (x along the sideline 0 to 28.65 m, y across 0 to 15.24 m) |
+| `vx_mps`, `vy_mps`, `speed_mps` | velocity along the court axes and speed, m/s (players and ball) |
+| `accel_mps2` | rate of change of speed, m/s²: + speeding up, − slowing down |
+| `accel_total_mps2` | size of the acceleration vector, m/s², which also counts changes of direction |
 | `has_ball` | this player holds the ball |
+| `possession` | team in possession (NBA "team control": changes only when the other team gains control) |
 | `source` | players: `tracked`; ball: `held` (at the holder), `flight` (ground line of a pass or shot), `floor` (loose) |
 
-Samples where an object was not seen for more than 0.2 s are left out, not guessed. Every run also
-writes per-frame tables, `diagnostics.json` (which stage is weak on this clip) and an annotated
-video with a top-down minimap.
+Speed and acceleration come from a Savitzky-Golay fit of each 10 Hz path, split at gaps, camera
+cuts and relink seams so none of them shows up as a spike. Samples where an object was not seen
+for more than 0.2 s are left out, not guessed.
+
+Also written per run:
+
+* `tracking_wide.csv`: the same data with **one row per 10 Hz sample**: `possession_team`,
+  `event` (what happened since the previous sample, e.g. `made_shot 3pt; possession_change made_shot`),
+  then `p<id>_team, _x_m, _y_m, _speed_mps, _accel_mps2, _has_ball` per player id and `ball_*`.
+* `events.csv` / `.parquet`: possession changes (cause: `made_shot`, `defensive_rebound`,
+  `steal_or_turnover`), offensive rebounds, and every shot that reaches the rim with `made`,
+  `points` (2 or 3 from the release spot), `shot_distance_m`, shooter, `confirmed` (the other
+  team inbounded afterwards) and `replay_suspect`. See `courtvision/events.py` for the rules and
+  how reliable each is.
+* per-frame tables, `diagnostics.json` (which stage is weak on this clip) and an annotated video:
+  ids, team colours, speed and acceleration under each player (red above 10 m/s), the ball's
+  speed, a possession banner, flashes for possession changes and shots, and a minimap with
+  velocity arrows.
 
 Starting point: [abdullahtarek/basketball_analysis](https://github.com/abdullahtarek/basketball_analysis).
 What CourtVision does beyond it:
@@ -90,6 +110,8 @@ courtvision/
   detect.py       the GPU passes: boxes and court keypoints
   camera.py       camera motion, cuts, a court mapping for every frame
   track.py        camera-compensated tracking of players and referees
+  kinematics.py   speed and acceleration on the 10 Hz paths
+  events.py       possession changes, shots and makes
   teams.py        team by jersey colour
   positions.py    court positions: project, relink, smooth, speed
   ball.py         ball: image track, holder, court position
