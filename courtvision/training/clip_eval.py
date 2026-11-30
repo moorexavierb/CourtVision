@@ -42,7 +42,7 @@ from .evaluate import iou_matrix, match, mot_metrics, mot_table
 
 # Physical limits used by sanity_checks. NBA tracking data puts top in-game speeds at about
 # 9-10 m/s (20-22 mph); anything well above is a mis-placed foot point or a swapped id.
-MAX_SPEED_MPS = 10.0
+from ..kinematics import MAX_ACCEL_MPS2, MAX_SPEED_MPS  # noqa: E402  (shared with the video labels)
 MAX_STEP_M = 1.5          # in 0.1 s: 15 m/s
 SAME_SPOT_M = 0.5         # two ids this close for SAME_SPOT_S are one player tracked twice
 SAME_SPOT_S = 1.0
@@ -311,6 +311,10 @@ def sanity_checks(tracking: pd.DataFrame, diagnostics: dict, hz: float = 10.0) -
     team = players[players.team.notna()].groupby(["sample", "team"]).size()
     out["over_five_a_team_share"] = round(float((team > 5).groupby("sample").any().sum() / max(n_samples, 1)), 3)
     out["too_fast_share"] = round(float((players.speed_mps > MAX_SPEED_MPS).mean()), 4)
+    if "accel_total_mps2" in players:
+        out["too_hard_accel_share"] = round(float((players.accel_total_mps2 > MAX_ACCEL_MPS2).mean()), 4)
+        out["speed_p95_mps"] = round(float(players.speed_mps.quantile(0.95)), 2) if players.speed_mps.notna().any() else None
+    out.update({f"events_{k}": v for k, v in (diagnostics.get("events") or {}).items() if not isinstance(v, dict)})
     p = players.sort_values(["id", "sample"])
     step = np.hypot(p.x_m.diff(), p.y_m.diff())[(p.id == p.id.shift()) & (p["sample"] == p["sample"].shift() + 1)]
     out["jumps_over_1.5m_share"] = round(float((step > MAX_STEP_M).mean()), 4) if len(step) else 0.0

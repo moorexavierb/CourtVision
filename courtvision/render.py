@@ -1,5 +1,11 @@
-"""Annotated video for checking the tracking by eye: boxes with ids and team colours, the ball,
-and a top-down minimap of the court positions in the corner."""
+"""Annotated video for checking the tracking by eye: boxes with ids and team colours, each
+player's speed and acceleration under their feet, the ball and its speed, a possession banner,
+flashes for possession changes and shots, and a top-down minimap with velocity arrows.
+
+Speeds and accelerations are the 10 Hz dataset's own values (the nearest sample), so what the
+video shows is exactly what tracking.parquet holds. A speed above MAX_SPEED_MPS (the clip checks'
+limit) is drawn in red.
+"""
 from __future__ import annotations
 
 import cv2
@@ -7,7 +13,33 @@ import numpy as np
 import pandas as pd
 
 from .court import CourtSpec
+from .kinematics import MAX_SPEED_MPS
 from .video import iter_frames
+
+FLASH_S = 2.0              # how long an event stays on screen
+FONT = cv2.FONT_HERSHEY_SIMPLEX
+
+
+def label(img, text: str, org, color, scale: float = 0.45, thick: int = 1, accent=None) -> None:
+    """Text on a dark box, readable over any background. accent: a team-coloured bar on the left,
+    with white text (a dark jersey colour is unreadable as text on a dark box)."""
+    (w, h), base = cv2.getTextSize(text, FONT, scale, thick)
+    x, y = int(org[0]), int(org[1])
+    pad = 10 if accent is not None else 0
+    cv2.rectangle(img, (x - 2, y - h - 3), (x + w + 2 + pad, y + base), (20, 20, 20), -1)
+    if accent is not None:
+        cv2.rectangle(img, (x - 2, y - h - 3), (x + 5, y + base), accent, -1)
+        cv2.rectangle(img, (x - 2, y - h - 3), (x + w + 2 + pad, y + base), accent, 2)
+        color = (255, 255, 255)
+    cv2.putText(img, text, (x + pad, y), FONT, scale, color, thick, cv2.LINE_AA)
+
+
+def kin_text(speed, accel) -> str:
+    """ "5.3 m/s +1.2" (acceleration in m/s^2; Hershey fonts have no superscript)."""
+    if speed is None or np.isnan(speed):
+        return ""
+    a = "" if accel is None or np.isnan(accel) else f" {accel:+.1f}m/s2"
+    return f"{speed:.1f}m/s{a}"
 
 
 def draw_court(court: CourtSpec, px_per_m: float = 12.0, pad: int = 10) -> np.ndarray:
@@ -25,11 +57,18 @@ def draw_court(court: CourtSpec, px_per_m: float = 12.0, pad: int = 10) -> np.nd
     return img
 
 
-def minimap(court: CourtSpec, players: pd.DataFrame, ball_xy, colors, px_per_m: float = 12.0, pad: int = 10):
+def minimap(court: CourtSpec, players: pd.DataFrame, ball_xy, colors, px_per_m: float = 12.0, pad: int = 10,
+            velocity: dict | None = None, arrow_s: float = 0.5):
+    """Top-down court; velocity {player id: (vx, vy)} adds an arrow to where each player will be
+    in arrow_s seconds at their current velocity."""
     img = draw_court(court, px_per_m, pad)
     p = lambda x, y: (int(pad + x * px_per_m), int(pad + y * px_per_m))
+    velocity = velocity or {}
     for r in players.itertuples():
         c = colors[int(r.team)] if r.team in (0, 1) else (128, 128, 128)
+        v = velocity.get(int(getattr(r, "player_id", -1)))
+        if v is not None and not np.isnan(v[0]):
+            cv2.arrowedLine(img, p(r.x_m, r.y_m), p(r.x_m + v[0] * arrow_s, r.y_m + v[1] * arrow_s), c, 1, tipLength=0.3)
         cv2.circle(img, p(r.x_m, r.y_m), 5, c, -1)
         cv2.circle(img, p(r.x_m, r.y_m), 5, (0, 0, 0), 1)
     if ball_xy is not None and not np.isnan(ball_xy[0]):
@@ -38,30 +77,74 @@ def minimap(court: CourtSpec, players: pd.DataFrame, ball_xy, colors, px_per_m: 
 
 
 def render_video(video, out_path, tracks: pd.DataFrame, remap: dict, team_of: dict, positions: pd.DataFrame,
-                 ball: pd.DataFrame, court: CourtSpec, colors, fps: float) -> None:
+                 ball: pd.DataFrame, court: CourtSpec, colors, fps: float, tracking: pd.DataFrame | None = None,
+                 hz: float = 10.0, events: pd.DataFrame | None = None, possession=None,
+                 team_names=("Team A", "Team B")) -> None:
     by_frame = {f: g for f, g in tracks.groupby("frame")}
     pos_by_frame = {f: g for f, g in positions.groupby("frame")}
+    kin, vel_at = {}, {}   # (sample, id) -> (speed, accel, vx, vy); sample -> {player id: (vx, vy)}
+    if tracking is not None and len(tracking):
+        for r in tracking.itertuples():
+            kin[(int(r.sample), int(r.id))] = (r.speed_mps, r.accel_mps2, r.vx_mps, r.vy_mps)
+            if r.id >= 0:
+                vel_at.setdefault(int(r.sample), {})[int(r.id)] = (r.vx_mps, r.vy_mps)
+    flashes = []   # (first frame, last frame, text, colour)
+    tname = lambda t: team_names[int(t)] if t in (0, 1) else "?"
+    tcol = lambda t: colors[int(t)] if t in (0, 1) else (200, 200, 200)
+    if events is not None:
+        for e in events.itertuples():
+            if e.event == "possession_change":
+                text = f"POSSESSION -> {tname(e.team)} ({str(e.cause).replace('_', ' ')})"
+            elif e.event == "offensive_rebound":
+                text = f"OFFENSIVE REBOUND {tname(e.team)}"
+            elif e.made:
+                text = f"MADE {int(e.points)}PT  {tname(e.team)}" + ("  (replay?)" if e.replay_suspect else "")
+            else:
+                text = f"MISSED SHOT  {tname(e.team)}"
+            flashes.append((int(e.frame), int(e.frame + FLASH_S * fps), text, tcol(e.team)))
     writer = None
     for f, frame in enumerate(iter_frames(video)):
         if writer is None:
             h, w = frame.shape[:2]
             writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
+        s = int(round(f / fps * hz))
         for r in by_frame.get(f, pd.DataFrame()).itertuples():
             pid = remap.get(r.track_id, r.track_id)
             team = team_of.get(pid, team_of.get(r.track_id, -1))
             c = (0, 220, 255) if r.role == "referee" else (colors[team] if team in (0, 1) else (128, 128, 128))
             cv2.rectangle(frame, (int(r.x1), int(r.y1)), (int(r.x2), int(r.y2)), c, 2)
-            label = "REF" if r.role == "referee" else str(pid)
-            cv2.putText(frame, label, (int(r.x1), int(r.y1) - 4), cv2.FONT_HERSHEY_SIMPLEX, 0.5, c, 2)
+            tag = "REF" if r.role == "referee" else str(pid)
+            cv2.putText(frame, tag, (int(r.x1), int(r.y1) - 4), FONT, 0.5, c, 2)
+            if r.role != "referee" and (s, int(pid)) in kin:
+                sp, ac, _, _ = kin[(s, int(pid))]
+                text = kin_text(sp, ac)
+                if text:
+                    label(frame, text, (r.x1, r.y2 + 14), (60, 60, 255) if sp > MAX_SPEED_MPS else (255, 255, 255), 0.4)
+        b_xy = None
         if f < len(ball):
             b = ball.iloc[f]
+            b_xy = (b.x_m, b.y_m)
             if not np.isnan(b.u):
                 cv2.circle(frame, (int(b.u), int(b.v)), 8, (0, 140, 255), 2)
-            mini = minimap(court, pos_by_frame.get(f, positions.iloc[:0]), (b.x_m, b.y_m), colors)
-            mh, mw = mini.shape[:2]
-            if mh < frame.shape[0] and mw < frame.shape[1]:
-                frame[-mh - 10:-10, -mw - 10:-10] = mini
-        cv2.putText(frame, str(f), (10, 25), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+                if (s, -1) in kin:
+                    text = kin_text(*kin[(s, -1)][:2])
+                    if text:
+                        label(frame, "ball " + text, (b.u + 10, b.v - 10), (0, 170, 255), 0.4)
+        mini = minimap(court, pos_by_frame.get(f, positions.iloc[:0]), b_xy, colors, velocity=vel_at.get(s))
+        mh, mw = mini.shape[:2]
+        if mh < frame.shape[0] and mw < frame.shape[1]:
+            frame[-mh - 10:-10, -mw - 10:-10] = mini
+        top = f"{f}"
+        if possession is not None and f < len(possession):
+            t = int(possession[f])
+            label(frame, f"possession: {tname(t) if t >= 0 else '-'}", (90, 25), (255, 255, 255), 0.7, 2,
+                  accent=tcol(t) if t >= 0 else None)
+        y = 60
+        for f0, f1, text, col in flashes:
+            if f0 <= f <= f1:
+                label(frame, text, (frame.shape[1] // 2 - 200, y), col, 0.9, 2, accent=col)
+                y += 36
+        cv2.putText(frame, top, (10, 25), FONT, 0.7, (255, 255, 255), 2)
         writer.write(frame)
     if writer is not None:
         writer.release()

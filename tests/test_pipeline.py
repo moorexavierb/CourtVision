@@ -93,6 +93,12 @@ def test_synthetic_play(tmp_path, broadcast_cam):
     p0 = t[(t.object == "player") & (t.id == who[0])].set_index("time_s")
     assert np.allclose(p0.loc[1.5, ["x_m", "y_m"]].to_numpy(float), truth(0, 45), atol=0.05)
     assert abs(p0.speed_mps.median() - VEL) < 0.05
+    players = t[t.object == "player"]
+    assert np.allclose(players.speed_mps, VEL, atol=0.1)          # every sample, track ends included
+    assert players.accel_mps2.abs().max() < 0.3                   # jogging at constant speed
+    # A pass within one team: no possession change, no shot (no hoop in the picture).
+    assert r.events.empty and set(t.possession) == {r.team_of[who[0]]}
+    assert len(r.wide) == 30 and r.wide.possession_team.nunique() == 1
     assert r.diagnostics["dataset"]["all_players_share"] == 1.0
 
     # Ball: held by player 0, then a straight ground line during the lob, then held by player 1.
@@ -110,6 +116,8 @@ def test_synthetic_play(tmp_path, broadcast_cam):
     write(r, video, tmp_path / "out", cfg)
     out = pd.read_parquet(tmp_path / "out" / "tracking.parquet")
     assert set(out.team.dropna()) == {"Team A", "Team B"} and len(out) == len(t)
-    for name in ["tracking.csv", "players_per_frame.parquet", "ball_per_frame.parquet", "frames.csv",
+    wide = pd.read_csv(tmp_path / "out" / "tracking_wide.csv")
+    assert len(wide) == 30 and sum(c.endswith("_accel_mps2") for c in wide.columns) == 11   # 10 players + ball
+    for name in ["tracking.csv", "tracking_wide.csv", "events.csv", "events.parquet", "players_per_frame.parquet", "ball_per_frame.parquet", "frames.csv",
                  "diagnostics.json", "play_tracked.mp4"]:
         assert (tmp_path / "out" / name).exists(), name

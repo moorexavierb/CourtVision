@@ -12,7 +12,9 @@ frames are related by one homography for every pixel. This module
    halves, which can still fit perfectly) are dropped first: every real view of a game maps the
    same way round, so the orientation most fits in the video share is the real one,
 3. keeps only the cuts where the court mapping really jumps (``confirm_cuts``): flashes and
-   graphics swing the brightness histogram without the camera moving.
+   graphics swing the brightness histogram without the camera moving,
+4. smooths the mapping over time within each shot and replaces frames where it jumps
+   (``stabilize_homographies``).
 
 Everything runs as a forward pass plus one backward fill, so it can later run on a live stream
 with a short delay.
@@ -23,6 +25,7 @@ from typing import Iterable, Optional
 
 import cv2
 import numpy as np
+import pandas as pd
 from tqdm.auto import tqdm
 
 from .court import CourtSpec, apply_h, fit_homography, orientation
@@ -240,4 +243,64 @@ def confirm_cuts(cuts: list[int], homographies: list[Optional[np.ndarray]], size
         b = homographies[t] if t < len(homographies) else None
         if a is None or b is None or np.median(np.linalg.norm(apply_h(a, pts) - apply_h(b, pts), axis=1)) > jump_m:
             out.append(t)
+    return out
+
+
+def stabilize_homographies(homographies: list[Optional[np.ndarray]], cuts: list[int], size: tuple[int, int],
+                           window: int = 7, jump_m: float = 1.0, calib: Optional[list[dict]] = None
+                           ) -> list[Optional[np.ndarray]]:
+    """Temporal smoothing of the image -> court mapping, with jump rejection.
+
+    Smoothing a homography's nine numbers directly mixes scale and position in ways that move the
+    court unevenly, so it is done where it matters: a grid of image points across the floor is
+    mapped to the court in every frame, each grid point's court track is cleaned and smoothed
+    within each shot (split at cuts and at frames with no mapping), and the homography is refitted
+    to the smoothed points.
+
+    1. Jumps: a frame whose grid lands more than jump_m (median over the grid) from a 5-frame
+       running median of its neighbours is a bad fit or a bad flow step; its points are replaced
+       by that median. calib[t]["h_jump_rejected"] records it.
+    2. Smoothing: a Savitzky-Golay fit (window frames, quadratic) of every grid point's track,
+       which follows real pans and zooms without lag and removes the frame-to-frame shimmer that
+       makes standing players appear to move. window <= 1 turns smoothing off.
+
+    Centred windows of a few frames: on a live stream this costs window / 2 frames of delay.
+    """
+    from scipy.signal import savgol_filter
+    n = len(homographies)
+    out = list(homographies)
+    if n < 3:
+        return out
+    w, h = size
+    gx, gy = np.meshgrid(np.linspace(0.1, 0.9, 6) * w, np.linspace(0.45, 0.95, 4) * h)
+    grid = np.stack([gx.ravel(), gy.ravel()], 1).astype(np.float64)
+    pts = np.full((n, len(grid), 2), np.nan)
+    for t, H in enumerate(homographies):
+        if H is not None:
+            pts[t] = apply_h(H, grid)
+    seg = np.zeros(n, int)
+    for c in cuts:
+        if 0 < c < n:
+            seg[c:] += 1
+    have = np.array([H is not None for H in homographies])
+    seg = np.where(have, seg * (n + 1) + np.cumsum(~have), -1)   # runs of mapped frames within a shot
+    for s in np.unique(seg[seg >= 0]):
+        i = np.flatnonzero(seg == s)
+        if len(i) < 3:
+            continue
+        P = pts[i].reshape(len(i), -1)
+        med = pd.DataFrame(P).rolling(5, center=True, min_periods=1).median().to_numpy()
+        dev = np.median(np.linalg.norm((P - med).reshape(len(i), -1, 2), axis=2), axis=1)
+        bad = dev > jump_m
+        P = np.where(bad[:, None], med, P)
+        if window > 1 and len(i) >= 5:
+            wl = min(window if window % 2 else window + 1, len(i) if len(i) % 2 else len(i) - 1)
+            P = savgol_filter(P, wl, min(2, wl - 1), axis=0, mode="interp")
+        P = P.reshape(len(i), -1, 2)
+        for k, t in enumerate(i):
+            Hn, _ = cv2.findHomography(grid, P[k], 0)
+            if Hn is not None:
+                out[t] = Hn / Hn[2, 2]
+            if calib is not None and t < len(calib):
+                calib[t]["h_jump_rejected"] = bool(bad[k])
     return out

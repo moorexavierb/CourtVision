@@ -3,12 +3,13 @@
     video ─► detect (players, referees, ball, hoop)        detect.py     GPU, cached
           ─► court keypoints                               detect.py     GPU, cached
           ─► camera motion + cuts                          camera.py     cached
-          ─► image -> court mapping for every frame        camera.py
+          ─► image -> court mapping for every frame        camera.py (smoothed, jumps rejected)
           ─► track ids through pans and cuts               track.py
-          ─► teams by jersey colour                        teams.py
+          ─► teams by jersey colour, cross-team ID swaps split teams.py
           ─► player court positions (relinked, smoothed)   positions.py
           ─► ball: image track, holder, court position     ball.py
-          ─► 10 Hz table                                   output.py
+          ─► possession changes, shots and makes           events.py
+          ─► 10 Hz table, speed and acceleration           output.py, kinematics.py
 
 ``run`` does the model passes (each cached per video, so re-runs only redo what changed) and
 ``analyze`` does the rest, which needs no GPU and is what the tests exercise. Every intermediate
@@ -26,7 +27,8 @@ import numpy as np
 import pandas as pd
 
 from . import ball as ball_mod
-from . import camera, diagnostics, output, positions as positions_mod, teams, track
+from . import camera, diagnostics, events as events_mod, output, positions as positions_mod, teams, track
+from .kinematics import seam_frames
 from .config import Config
 from .court import get_court
 from .video import cached, iter_frames, read_frames_at, video_info
@@ -51,6 +53,9 @@ class Result:
     team_colors: Optional[np.ndarray] = None
     diagnostics: dict = field(default_factory=dict)
     frames: Optional[pd.DataFrame] = None  # per-frame diagnostics table
+    events: Optional[pd.DataFrame] = None  # possession changes and shots (events.py)
+    possession: Optional[np.ndarray] = None  # team in possession per frame (-1 = nobody yet)
+    wide: Optional[pd.DataFrame] = None    # the 10 Hz dataset, one row per sample (output.wide_table)
 
 
 def run(video: str | Path, cfg: Optional[Config] = None, out_dir: str | Path | None = None,
@@ -96,29 +101,51 @@ def analyze(dets: pd.DataFrame, keypoints: np.ndarray, motion: list, cuts: list[
     H, calib = camera.track_homographies(keypoints, motion, court, cfg.court.keypoint_conf,
                                          cfg.court.max_flow_frames, cfg.court.smoothing, cfg.court.reject_m)
     cuts = camera.confirm_cuts(cuts, H, size)
+    H = camera.stabilize_homographies(H, cuts, size, cfg.court.stabilize_window, cfg.court.jump_m, calib)
     tracks = track.track_people(dets, n, fps, motion, cuts, cfg.tracking.track_buffer)
 
-    colors = None
+    colors, splits = None, {}
     if team_of is None:
         wanted = sorted({f for fs in teams.sample_frames(tracks).values() for f in fs})
-        team_of, colors = teams.assign_teams(team_frames(wanted) if team_frames else {}, tracks)
-    pos, remap = positions_mod.player_positions(tracks, H, court, team_of, fps, cfg.tracking)
+        crops = teams.track_crops(team_frames(wanted) if team_frames else {}, tracks)
+        team_of, colors = teams.assign_teams({}, tracks, crops=crops)
+        if cfg.tracking.split_team_switches:
+            tracks, splits, crops = teams.split_team_switches(tracks, crops, colors)
+            if splits:
+                team_of, colors = teams.assign_teams({}, tracks, crops=crops)
+    pos, remap = positions_mod.player_positions(tracks, H, court, team_of, fps, cfg.tracking, cuts)
     ball = ball_mod.ball_table(dets, tracks, remap, pos, H, court, fps, cfg.ball)
-    table = output.tracking_table(pos, ball, n, fps, cfg.output.hz)
+    ev, possession = events_mod.detect_events(ball, dets, pos, team_of, cuts, court, fps, cfg.events)
+    table = output.tracking_table(pos, ball, n, fps, cfg.output.hz, cuts=cuts, seams=seam_frames(tracks, remap),
+                                  speed_window_s=cfg.tracking.speed_window_s,
+                                  accel_window_s=cfg.tracking.accel_window_s, possession=possession)
 
     n_samples = len(np.arange(0, (n - 1) / fps + 1e-9, 1.0 / cfg.output.hz)) if n else 0
+    wide = output.wide_table(table, n_samples, cfg.output.hz, fps, events=ev, possession=possession)
     frames = diagnostics.frame_table(n, calib, dets, pos, ball)
     summary = diagnostics.summarize(frames, tracks, remap, cuts, fps, output.coverage(table, n_samples))
-    return Result(fps, size, dets, tracks, H, calib, cuts, team_of, remap, pos, ball, table, colors, summary, frames)
+    summary["events"] = events_mod.summarize(ev)
+    summary["players"]["team_switch_splits"] = len(splits)
+    return Result(fps, size, dets, tracks, H, calib, cuts, team_of, remap, pos, ball, table, colors, summary, frames,
+                  ev, possession, wide)
 
 
 def write(result: Result, video: Path, out_dir: Path, cfg: Config) -> None:
-    """tracking.parquet/.csv (the dataset), per-frame tables for debugging, diagnostics, video."""
+    """tracking.parquet/.csv (the dataset), tracking_wide.csv (one row per sample), events,
+    per-frame tables for debugging, diagnostics, video."""
     out_dir.mkdir(parents=True, exist_ok=True)
     names = cfg.output.team_names
-    t = result.tracking.assign(team=result.tracking.team.map(lambda k: names[int(k)] if k in (0, 1) else None))
+    name = lambda k: names[int(k)] if k in (0, 1) else None
+    t = result.tracking.assign(team=result.tracking.team.map(name), possession=result.tracking.possession.map(name))
     t.to_parquet(out_dir / "tracking.parquet", index=False)
     t.to_csv(out_dir / "tracking.csv", index=False)
+    wide = result.wide.copy()
+    for c in [c for c in wide.columns if c.endswith("_team") or c == "possession_team"]:
+        wide[c] = wide[c].map(name)
+    wide.to_csv(out_dir / "tracking_wide.csv", index=False)
+    ev = result.events.assign(team=result.events.team.map(name))
+    ev.to_parquet(out_dir / "events.parquet", index=False)
+    ev.to_csv(out_dir / "events.csv", index=False)
     result.positions.to_parquet(out_dir / "players_per_frame.parquet", index=False)
     result.ball.to_parquet(out_dir / "ball_per_frame.parquet", index=False)
     result.frames.to_csv(out_dir / "frames.csv", index=False)
@@ -128,5 +155,6 @@ def write(result: Result, video: Path, out_dir: Path, cfg: Config) -> None:
         from .render import render_video
         render_video(video, out_dir / f"{video.stem}_tracked.mp4", result.tracks, result.remap, result.team_of,
                      result.positions, result.ball, get_court(cfg.court.standard),
-                     teams.team_bgr(result.team_colors), result.fps)
+                     teams.team_bgr(result.team_colors), result.fps, tracking=result.tracking, hz=cfg.output.hz,
+                     events=result.events, possession=result.possession, team_names=names)
     log.info("Wrote %s", out_dir)

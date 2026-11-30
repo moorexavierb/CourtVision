@@ -79,9 +79,28 @@ jersey from background (the cluster owning the crop corners); each track's media
 2. `relink`: a track that ends is joined to one that starts within `relink_max_gap_s`, on the
    same team, never on screen together, and reachable at `relink_max_speed_mps`. This mends
    breaks from occlusion, missed detections and cuts.
-3. `smooth`: per player a 5-frame median (foot-point spikes when a box is cut off), gaps up to
-   `max_fill_s` interpolated, a moving average over `smooth_window_s`, speed from the smoothed
-   path.
+   Links are chosen together over the whole clip (maximum-weight assignment, look-ahead and
+   back), not greedily.
+3. `basketball_limits`: ids seen for under `min_track_s` are dropped; at most
+   `max_players_per_team` (5) per team per frame, the shortest-lived ids losing out.
+4. `smooth` (`tracking.smoother`): `rts` (default) is a constant-velocity Kalman filter with a
+   Rauch-Tung-Striebel backward pass: chi-square gating drops foot-point spikes, the velocity is
+   capped at `max_speed_mps`, short gaps are bridged by the motion model, paths are split at
+   long gaps and cuts, and unlike a moving average the ends of a track are not biased. `kalman`
+   is the same forward only (no look-ahead, for live use); `moving_average` is the old 5-frame
+   median + moving average.
+
+Before that, `teams.split_team_switches` cuts a track in two where its jersey colour changes team
+(an ID swap when two opponents cross), at the frame its box overlaps another most, so relinking
+can give each half to the right player. Swaps between teammates are not caught by colour.
+
+## Court mapping, last step (`camera.stabilize_homographies`)
+
+A grid of floor points is mapped to the court every frame. Within each shot, a frame whose grid
+lands more than `court.jump_m` from the running median of its neighbours is replaced, and every
+grid point's court track is smoothed (Savitzky-Golay, `court.stabilize_window` frames); the
+homography is refitted to the smoothed points. Standing players stop shimmering, and a bad
+frame no longer teleports everyone.
 
 ## Ball (`ball.py`)
 
@@ -102,6 +121,25 @@ The per-frame positions are linearly resampled onto a uniform clock (`output.hz`
 sample per 0.1 s). A sample is left out when the observations around it are more than 0.2 s
 apart, so gaps are never papered over. `coverage` reports players per sample, the share of
 samples with all ten players, and the ball's share by how it was placed.
+
+## Speed and acceleration (`kinematics.py`)
+
+On each object's 10 Hz path, split at missing samples, cuts and relink seams: a Savitzky-Golay
+quadratic fit over `speed_window_s` (0.5 s) for velocity and `accel_window_s` (1.0 s) for
+acceleration. `accel_mps2` is the tangential part (speeding up or slowing down);
+`accel_total_mps2` the full vector. Segments under 3 samples get no speed, under 5 no
+acceleration.
+
+## Possession and shots (`events.py`)
+
+Possession follows NBA team control: a team gains it after holding the ball for
+`events.min_control_s`; passes, shots and loose balls do not change it. Shots are free balls
+that reach the rim area; a make is the ball seen above the rim and then, within
+`events.max_drop_s`, below it, with the line between crossing the rim height inside the rim, and
+the ball seen in the net. Makes are confirmed by the other team gaining control within
+`events.confirm_window_s`, and a second make by the same team across a cut with no opposing
+control in between is flagged as a likely replay. Points from the release spot against the
+three-point arc and corner strip.
 
 ## Diagnostics (`diagnostics.py`)
 

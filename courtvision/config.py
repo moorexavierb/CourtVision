@@ -34,6 +34,8 @@ class Court:
     max_flow_frames: int = 150       # longest stretch the mapping is carried on camera motion alone
     smoothing: float = 0.5           # weight on the camera-tracked mapping when a keypoint fit agrees
     reject_m: float = 1.5            # keypoint fits this far from the tracked mapping are rejected
+    stabilize_window: int = 7        # frames in the temporal smoothing of the mapping (<= 1: off)
+    jump_m: float = 1.0              # a frame whose mapping jumps this far from its neighbours is replaced
 
 
 @dataclass
@@ -41,8 +43,17 @@ class Tracking:
     track_buffer: int = 60           # frames a lost track survives (screens in the paint)
     relink_max_gap_s: float = 1.0    # join a track that ends to one that starts this soon after
     relink_max_speed_mps: float = 7.0
-    smooth_window_s: float = 0.3     # moving average on court positions
+    smoother: str = "rts"            # rts (Kalman + backward pass), kalman (forward only, live), moving_average
+    smooth_window_s: float = 0.3     # moving_average only
+    accel_sigma: float = 4.0         # Kalman: how hard players accelerate (m/s^2, white-noise model)
+    meas_sigma: float = 0.3          # Kalman: foot-point noise on the court (m)
+    max_speed_mps: float = 11.0      # velocity cap: faster than any NBA sprint (about 9-10 m/s)
+    min_track_s: float = 0.25        # ids seen for less than this (after relinking) are dropped
+    max_players_per_team: int = 5    # extra boxes in a frame go to the shortest-lived ids
+    split_team_switches: bool = True # split a track whose jersey colour changes team mid-way (an ID swap)
     max_fill_s: float = 0.5          # gaps up to this long inside a track are interpolated
+    speed_window_s: float = 0.5      # Savitzky-Golay window for speed on the 10 Hz path (kinematics.py)
+    accel_window_s: float = 1.0      # wider window for acceleration (a second derivative is noisier)
 
 
 @dataclass
@@ -52,6 +63,16 @@ class Ball:
     hold_distance: float = 0.35      # ball-to-hand distance, as a fraction of the player's box height
     max_rel_speed: float = 1.5       # a held ball moves with the player: under this many box heights/s
     max_flight_s: float = 3.0        # longest free-ball stretch drawn as a straight ground line
+
+
+@dataclass
+class Events:
+    min_control_s: float = 0.3       # a team gains possession after holding the ball this long
+    rim_frac: float = 0.25           # rim height inside the hoop box, from its top, as a share of its height
+    max_drop_s: float = 0.5          # ball seen above the rim, then below it within this time
+    make_debounce_s: float = 2.0     # at most one make per this many seconds
+    max_shot_flight_s: float = 3.5   # longer from release to rim: not one shot by the last holder
+    confirm_window_s: float = 12.0   # a make is confirmed when the other team gains control within this
 
 
 @dataclass
@@ -70,6 +91,7 @@ class Config:
     court: Court = field(default_factory=Court)
     tracking: Tracking = field(default_factory=Tracking)
     ball: Ball = field(default_factory=Ball)
+    events: Events = field(default_factory=Events)
     output: Output = field(default_factory=Output)
 
     @classmethod
