@@ -145,6 +145,7 @@ near-duplicates.
 
 Scoring rules in the notebooks: each source is scored only on the classes it labels itself
 (SportsMOT's referee, ball and hoop boxes, and the court pseudo-labels, came from the current
-models); court frames held back for scoring are chosen before pseudo-labelling; the new model
-replaces the current one only if it is at least as good on test images not tied to the
-dataset the current model was trained on.
+models); court frames held back for scoring are chosen before pseudo-labelling; the new model is
+compared with the previous one on test images not tied to the dataset the previous model was
+trained on, and warnings name any metric where it is worse, but the new model always replaces it
+(notebook 01 trains the models the pipeline uses).
