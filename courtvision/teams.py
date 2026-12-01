@@ -135,6 +135,8 @@ def sample_frames(tracks: pd.DataFrame, per_track: int = 12, every: int = 60, ma
 def to_lab(bgr: np.ndarray) -> np.ndarray:
     """(N, 3) colour features: CIELAB (L 0-100, a, b) with L scaled by L_WEIGHT."""
     px = np.asarray(bgr, np.uint8).reshape(-1, 1, 3).astype(np.float32) / 255.0
+    if not len(px):   # e.g. no floor showing around the players in a frame
+        return np.zeros((0, 3), np.float32)
     lab = cv2.cvtColor(px, cv2.COLOR_BGR2Lab).reshape(-1, 3)
     lab[:, 0] *= L_WEIGHT
     return lab
@@ -370,11 +372,19 @@ def _anchored_kmeans(X: np.ndarray, w: np.ndarray, anchor: np.ndarray, n_init: i
     return best[1], best[2]
 
 
-def _silhouette(Z: np.ndarray, labels: np.ndarray) -> Optional[float]:
-    """Mean silhouette: 1 = the two groups are far apart, 0 = they overlap."""
+def _silhouette(Z: np.ndarray, labels: np.ndarray, max_points: int = 2000, seed: int = 0) -> Optional[float]:
+    """Mean silhouette: 1 = the two groups are far apart, 0 = they overlap. On more than max_points
+    tracks (a full game has thousands) it is the mean over a fixed random sample of them."""
     if len(Z) < 3 or min(np.bincount(labels, minlength=2)) < 2:
         return None
-    D = np.linalg.norm(Z[:, None] - Z[None], axis=2)
+    if len(Z) > max_points:
+        pick = np.sort(np.random.default_rng(seed).choice(len(Z), max_points, replace=False))
+        Z, labels = Z[pick], labels[pick]
+        if min(np.bincount(labels, minlength=2)) < 2:
+            return None
+    sq = (Z ** 2).sum(1)
+    D = np.sqrt(np.maximum(sq[:, None] + sq[None] - 2 * Z @ Z.T, 0))
+    np.fill_diagonal(D, 0.0)
     s = []
     for i in range(len(Z)):
         own = labels == labels[i]
@@ -531,8 +541,11 @@ def split_team_switches(tracks: pd.DataFrame, crops: dict, centres: Union[np.nda
         lambda X: np.argmin(np.linalg.norm(X[:, None] - np.asarray(centres)[None], axis=2), axis=1))
     tracks, crops = tracks.copy(), dict(crops)
     next_id = int(tracks.track_id.max()) + 1
-    players = tracks[tracks.role == "player"]
-    by_frame = {f: g for f, g in players.groupby("frame")}
+    players = tracks[tracks.role == "player"].sort_values("frame", kind="stable")
+    # boxes of one frame by slicing (a pandas group per frame is too heavy on a full game)
+    p_frame = players.frame.to_numpy(int)
+    p_tid = players.track_id.to_numpy(int)
+    p_box = players[["x1", "y1", "x2", "y2"]].to_numpy(float)
     born = {}
     for tid, cs in list(crops.items()):
         if len(cs) < 2 * min_side:
@@ -551,15 +564,17 @@ def split_team_switches(tracks: pd.DataFrame, crops: dict, centres: Union[np.nda
             continue
         k = best[1]
         fa, fb = cs[k - 1][0], cs[k][0]
-        mine = players[(players.track_id == tid) & (players.frame > fa) & (players.frame <= fb)]
+        a0, b0 = np.searchsorted(p_frame, [fa, fb], side="right")
+        mine = a0 + np.flatnonzero(p_tid[a0:b0] == tid)
         split, top = (fa + fb) // 2 + 1, 0.0
-        for r in mine.itertuples():   # the swap happens where this box overlaps someone else's most
-            others = by_frame[r.frame]
-            others = others[others.track_id != tid][["x1", "y1", "x2", "y2"]].to_numpy(float)
+        for i in mine:   # the swap happens where this box overlaps someone else's most
+            lo = np.searchsorted(p_frame, p_frame[i], side="left")
+            hi = np.searchsorted(p_frame, p_frame[i], side="right")
+            others = p_box[lo:hi][p_tid[lo:hi] != tid]
             if len(others):
-                o = float(_iou(np.array([r.x1, r.y1, r.x2, r.y2], float), others).max())
+                o = float(_iou(p_box[i], others).max())
                 if o > top:
-                    split, top = int(r.frame), o
+                    split, top = int(p_frame[i]), o
         sel = (tracks.track_id == tid) & (tracks.frame >= split)
         tracks.loc[sel, "track_id"] = next_id
         crops[tid] = [c for c in cs if c[0] < split]
@@ -585,10 +600,11 @@ def team_bgr(team_colors: Optional[np.ndarray]) -> list[tuple[int, int, int]]:
 
 
 def team_sheet(teams: Teams, tracks: pd.DataFrame, remap: Optional[dict] = None,
-               names=("Team A", "Team B"), per_row: int = 16) -> np.ndarray:
+               names=("Team A", "Team B"), per_row: int = 16, max_rows: int = 6) -> np.ndarray:
     """One crop per track, in rows by team (then referees), labelled with the player id the video
     shows; a red frame marks a track whose crops disagree (confidence under 0.5). For checking the
-    teams by eye: every row should be one jersey."""
+    teams by eye: every row should be one jersey. At most max_rows rows per group, longest tracks
+    first (a full game has thousands of tracks; a JPEG can't be taller than 65,500 pixels)."""
     remap = remap or {}
     tw, th = THUMB
     life = tracks.groupby("track_id").size()
@@ -601,8 +617,11 @@ def team_sheet(teams: Teams, tracks: pd.DataFrame, remap: Optional[dict] = None,
         ids = sorted(ids, key=lambda t: -life.get(t, 0))
         head = np.full((26, per_row * tw, 3), 30, np.uint8)
         cv2.rectangle(head, (4, 5), (20, 21), col, -1)
-        cv2.putText(head, f"{title}: {len(ids)} tracks", (28, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
+        shown = max_rows * per_row if max_rows else len(ids)
+        more = f" (the {shown} longest shown)" if len(ids) > shown else ""
+        cv2.putText(head, f"{title}: {len(ids)} tracks{more}", (28, 19), cv2.FONT_HERSHEY_SIMPLEX, 0.55,
                     (255, 255, 255), 1, cv2.LINE_AA)
+        ids = ids[:shown]
         blocks.append(head)
         tiles = []
         for t in ids:

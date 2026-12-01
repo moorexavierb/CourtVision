@@ -18,6 +18,7 @@ dependencies = [
     "pyyaml>=6.0",
     "tqdm>=4.65",
     "pillow>=10.0",
+    "xlsxwriter>=3.1",   # one Excel workbook per game (excel.py)
 ]
 
 [project.optional-dependencies]
@@ -30,6 +31,8 @@ models = [
     # Score bug OCR (PP-OCR models in ONNX, bundled with the package; runs on the CPU, offline)
     "rapidocr>=3.10,<4",
     "onnxruntime>=1.17",
+    # ffmpeg for the H.264 annotated video where none is installed (local Windows Jupyter)
+    "imageio-ffmpeg>=0.4.9",
 ]
 # TrackEval (HOTA) is installed by notebook 01 with `pip install --no-deps trackeval`: its metadata pins
 # numpy and opencv-python versions that would replace Colab's. Without it, evaluate.py falls back to MOTA/IDF1.

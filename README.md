@@ -67,7 +67,10 @@ Also written per run:
 
 * `tracking_wide.csv`: the same data with **one row per 10 Hz sample**: `possession_team`,
   `event` (what happened since the previous sample, e.g. `made_shot 3pt; possession_change made_shot`),
-  then `p<id>_team, _x_m, _y_m, _speed_mps, _accel_mps2, _has_ball` per player id and `ball_*`.
+  the game state, then ten player slots, `a1`..`a5` (Team A) and `b1`..`b5` (Team B), each with
+  `_id, _x_m, _y_m, _speed_mps, _accel_mps2, _has_ball`, and `ball_*`. A player keeps his slot
+  while he is seen and a new id takes the lowest free one, so the width is fixed however many ids
+  a game has (the tracker restarts ids at every camera cut: thousands over a full game).
 * `events.csv` / `.parquet`: possession changes (cause: `made_shot`, `defensive_rebound`,
   `steal_or_turnover`), offensive rebounds, and every shot that reaches the rim with `made`,
   `points` (2 or 3 from the release spot), `shot_distance_m`, shooter, `confirmed` (the other
@@ -118,6 +121,31 @@ How leakage between training and scoring is kept out (`courtvision/training/sour
 * a new model replaces the current one only if it is at least as good on test images the current
   model cannot have seen.
 
+## Full games
+
+A 2-hour broadcast is about 216,000 frames (30 fps). What keeps that practical:
+
+* **Model passes in pieces** (`video.chunk_s`, 10 minutes of video): each piece of the detection,
+  court-keypoint and camera-motion passes is saved to the cache as soon as it is done, so a Colab
+  disconnect loses at most one piece; the next run carries on from there, then merges the pieces
+  into one cache file. Cache files are written under a temporary name and renamed, so a file cut
+  short by a disconnect is never read as finished.
+* **59.94 fps video at every 2nd frame** (`video.max_fps: 30`): the tracker and thresholds are made
+  for ~30 fps, and it halves the GPU time. Frame numbers in every table count processed frames.
+* **Half precision** for the detector on a GPU (`detection.half`): about twice as fast on a T4.
+* Every stage after the models scales linearly: per-frame work uses array slices instead of a
+  pandas group per frame, relinking only compares tracks that start within `relink_max_gap_s`
+  of another's end and solves each group of candidate links on its own, the team split's
+  separation score samples at most 2,000 tracks, and `teams.jpg` shows the 96 longest tracks per
+  team. On a synthetic 2-hour game (216,000 frames, 2.7 million boxes, 604 camera cuts) everything
+  after the models took 13 minutes on one CPU core with a 3.9 GB memory peak, and the workbook
+  (72,000 rows by 102 columns of 10 Hz tracking) 22 seconds.
+* The annotated video is written as H.264 through ffmpeg (about 1 GB per hour at 720p instead of
+  10+ GB with OpenCV's mp4v), on local disk first and then moved into place.
+
+Not yet measured on a real game: our estimate is about 1.5 hours per game on an A100 and 3 to 4 on
+a T4 for the model passes, plus about an hour for each marked-up video.
+
 ## Quick start (Colab)
 
 1. `notebooks/01_train_models.ipynb`: trains both models in one run, top to bottom. Thresholds
@@ -127,7 +155,18 @@ How leakage between training and scoring is kept out (`courtvision/training/sour
    everything downstream uses them; a comparison with the previous models is reported, with warnings. Part C runs the real pipeline on held-out SportsMOT games (scored against their
    tracks, with overlay videos and ID timelines) and on your own clips (sanity checks), and saves a
    short tracking dataset per clip in `reports/clips_<RUN_TAG>/`.
-2. `notebooks/00_end_to_end_colab.ipynb`: run on a clip; shows diagnostics, the 10 Hz table, a top-down replay and the annotated video. Reads `models/tuned_config.yaml` when it exists.
+2. `notebooks/00_end_to_end_colab.ipynb`: runs **every full game** in `input_videos/classic_playoffs/`
+   (downloaded by `fetch_classic_playoffs.py`; shorter videos such as test clips are skipped) and
+   writes, in `output/classic_playoffs/`, **one Excel workbook per game named after it**
+   (`2016-06-19 CLE vs GSW.xlsx`: game sheet, 10 Hz tracking, events, players, official
+   play-by-play), **a marked-up video for 3 games picked at random**, `games.csv` (dates, teams,
+   NBA.com game ids, progress) and each game's full outputs in `data/<game>/`. Each game's NBA.com
+   id is looked up from its title's date and teams (NBA Stats scoreboard, else NBA.com's games
+   page), so the official play-by-play checks the score bug; where neither answers, paste the
+   game's nba.com address into `games.csv` and run again. Resumable: after a Colab disconnect, run all again; finished games are skipped and the
+   model passes continue from their last saved piece (every 10 minutes of video). Then it shows
+   diagnostics, the 10 Hz table, the game state, a top-down replay and the video for one game.
+   Reads `models/tuned_config.yaml` when it exists. Also runs in local Jupyter (Windows, Mac, Linux).
 3. `notebooks/02_collect_frames_to_label.ipynb`: picks the frames of your clips the models get wrong and exports them with pre-labels for Roboflow; corrected, they feed back into 01.
 
 Each notebook has a `BRANCH` setting in its clone cell for testing a pull request. Store the
@@ -149,7 +188,8 @@ pytest
 courtvision/
   config.py       all settings (configs/default.yaml overrides them)
   court.py        court landmarks in metres, homography fitting
-  video.py        frame reading, per-video cache of model passes
+  video.py        frame reading (every 2nd frame of 60 fps video), per-video cache of model passes
+                  (saved in pieces, so a long game resumes), H.264 writer
   detect.py       the GPU passes: boxes and court keypoints
   camera.py       camera motion, cuts, a court mapping for every frame
   track.py        camera-compensated tracking of players and referees
@@ -165,6 +205,8 @@ courtvision/
   diagnostics.py  per-stage numbers and a per-frame table
   render.py       annotated video with minimap
   pipeline.py     run (model passes, cached) and analyze (everything after, no GPU)
+  batch.py        every game in a folder: which game each video is, NBA.com ids, resumable runs
+  excel.py        one Excel workbook per game
   training/       dataset build and cross-validation, labels, crops, scoring, frame mining
 tests/            synthetic broadcast camera and clips with known answers
 ```

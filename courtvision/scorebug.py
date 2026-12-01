@@ -649,7 +649,8 @@ def sample_frames(video: str | Path, k: int, skip: float = 0.02) -> list[np.ndar
     return out
 
 
-def read_video(video: str | Path, cfg, fps: float, n_frames: int, hz: float, ocr: Optional[OCR] = None) -> dict:
+def read_video(video: str | Path, cfg, fps: float, n_frames: int, hz: float, ocr: Optional[OCR] = None,
+               stride: int = 1) -> dict:
     """Find the bug and read it at every output sample. {"layout": Layout, "reads": DataFrame,
     "note": why nothing was read}. cfg: config.GameState."""
     from .video import iter_frames_at
@@ -673,7 +674,7 @@ def read_video(video: str | Path, cfg, fps: float, n_frames: int, hz: float, ocr
         want.setdefault(int(min(round(s / hz * fps), n_frames - 1)), []).append(s)
 
     def gen():
-        for f, img in iter_frames_at(video, want):
+        for f, img in iter_frames_at(video, want, stride):
             for s in want[f]:
                 yield s, f, img
 

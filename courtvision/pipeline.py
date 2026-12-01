@@ -19,6 +19,7 @@ table is kept on the result, so any stage can be inspected in a notebook.
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
 from dataclasses import dataclass, field
@@ -34,7 +35,7 @@ from . import teams, track
 from .kinematics import seam_frames
 from .config import Config
 from .court import get_court
-from .video import cached, iter_frames, iter_frames_at, video_info
+from .video import cached, cached_chunks, frame_stride, iter_frames, iter_frames_at, take, video_info
 
 log = logging.getLogger(__name__)
 
@@ -61,6 +62,7 @@ class Result:
     wide: Optional[pd.DataFrame] = None    # the 10 Hz dataset, one row per sample (output.wide_table)
     teams: Optional[teams.Teams] = None     # per-track team confidence, referees by colour, crops (teams.py)
     game: Optional[gamestate.GameState] = None  # score, period, clocks, timeouts per sample; play-by-play
+    stride: int = 1                   # every how many video frames were processed (video.frame_stride)
 
 
 def run(video: str | Path, cfg: Optional[Config] = None, out_dir: str | Path | None = None,
@@ -68,35 +70,63 @@ def run(video: str | Path, cfg: Optional[Config] = None, out_dir: str | Path | N
     """Run the whole pipeline on one video; outputs go to out_dir (default output.dir/<video name>)."""
     cfg = cfg or Config()
     video = Path(video)
-    fps, n, size = video_info(video)
+    raw_fps = video_info(video)[0]
+    stride = frame_stride(raw_fps, cfg.video.max_fps)
+    fps, n, size = video_info(video, stride)
+    if stride > 1:
+        log.info("%.2f fps video: every %d frames processed (%.2f fps)", raw_fps, stride, fps)
     c, cache = cfg, cfg.output.cache_dir
+    sk = (("stride", stride),) if stride > 1 else ()      # cache keys of every-frame runs stay as they were
+    # A full game is done in pieces of video.chunk_s, each saved when done, so a disconnect only
+    # loses the piece it was on (video.cached_chunks).
+    chunk = int(round(cfg.video.chunk_s * fps)) if cfg.video.chunk_s else 0
 
     from .detect import detect_keypoints, detect_objects
-    dets = cached(cache, video, "detect", (c.models.detector, c.detection),
-                  lambda: detect_objects(iter_frames(video), c.models.detector, c.detection, c.models.device, n))
-    kps = cached(cache, video, "keypoints", (c.models.court_keypoints, c.court.keypoint_imgsz),
-                 lambda: detect_keypoints(iter_frames(video), c.models.court_keypoints, c.court, c.models.device, total=n))
+
+    def det_part(start, count, prev):
+        got = [0]
+        df = detect_objects(take(iter_frames(video, stride, start), count, got), c.models.detector, c.detection,
+                            c.models.device, max(min(count, n - start), 0))
+        return df.assign(frame=df.frame + start), got[0]
+    dets = cached_chunks(cache, video, "detect", (c.models.detector, c.detection) + sk, det_part,
+                         lambda ps: pd.concat(ps, ignore_index=True), chunk, n)
+
+    def kp_part(start, count, prev):
+        got = [0]
+        kp = detect_keypoints(take(iter_frames(video, stride, start), count, got), c.models.court_keypoints, c.court,
+                              c.models.device, total=max(min(count, n - start), 0))
+        return kp, got[0]
+    kps = cached_chunks(cache, video, "keypoints", (c.models.court_keypoints, c.court.keypoint_imgsz) + sk, kp_part,
+                        lambda ps: np.concatenate([p.reshape(-1, 18, 3) for p in ps]), chunk, n)
     n = len(kps)  # frames actually decoded (container frame counts can be off)
 
-    def motion_pass():
-        people = dets[dets.role.isin(["player", "referee"])]
-        boxes = [[] for _ in range(n)]
-        for r in people.itertuples():
-            if r.frame < n:
-                boxes[r.frame].append((r.x1, r.y1, r.x2, r.y2))
-        return camera.estimate_motion(iter_frames(video), boxes, total=n)
-    motion, cuts = cached(cache, video, "motion", (c.models.detector, c.detection, "v2"), motion_pass)
-    bug = read_score_bug(video, cfg, fps, n)
+    boxes = []
+
+    def motion_part(start, count, prev):
+        if not boxes:
+            boxes.extend([] for _ in range(n))
+            people = dets[dets.role.isin(["player", "referee"]) & (dets.frame < n)]
+            for f, b in zip(people.frame.to_numpy(int), people[["x1", "y1", "x2", "y2"]].to_numpy(float)):
+                boxes[f].append(tuple(b))
+        state = copy.deepcopy(prev[2]) if prev is not None else {}
+        got = [0]
+        m, cu = camera.estimate_motion(take(iter_frames(video, stride, start), count, got), boxes,
+                                       total=max(min(count, n - start), 0), state=state)
+        return (m, cu, state), got[0]
+    motion, cuts = cached_chunks(cache, video, "motion", (c.models.detector, c.detection, "v2") + sk, motion_part,
+                                 lambda ps: ([m for p in ps for m in p[0]], [t for p in ps for t in p[1]]), chunk, n)
+    bug = read_score_bug(video, cfg, fps, n, stride)
     pbp_info = load_pbp(video, cfg, bug)
 
     result = analyze(dets, kps[:n], motion[:n], cuts, fps, size, cfg,
-                     team_frames=lambda wanted: iter_frames_at(video, wanted), bug=bug, pbp_info=pbp_info)
+                     team_frames=lambda wanted: iter_frames_at(video, wanted, stride), bug=bug, pbp_info=pbp_info)
+    result.stride = stride
     if write_outputs:
         write(result, video, Path(out_dir or cfg.output.dir) / video.stem, cfg)
     return result
 
 
-def read_score_bug(video: Path, cfg: Config, fps: float, n: int) -> Optional[dict]:
+def read_score_bug(video: Path, cfg: Config, fps: float, n: int, stride: int = 1) -> Optional[dict]:
     """The score bug's layout and its reads at every output sample (scorebug.read_video), cached
     like the model passes. None when game_state.enabled is off; a note when RapidOCR is missing."""
     gs = cfg.game_state
@@ -107,8 +137,9 @@ def read_score_bug(video: Path, cfg: Config, fps: float, n: int) -> Optional[dic
     if ocr is None:   # not cached, so installing rapidocr and re-running reads the bug
         return {"layout": None, "reads": None, "note": "rapidocr is not installed (pip install rapidocr onnxruntime)"}
     key = (gs.layout_frames, sorted((k, tuple(v)) for k, v in gs.fields.items()), cfg.output.hz, "v1")
+    key = key + ((("stride", stride),) if stride > 1 else ())
     return cached(cfg.output.cache_dir, video, "scorebug", key,
-                  lambda: scorebug.read_video(video, gs, fps, n, cfg.output.hz, ocr=ocr))
+                  lambda: scorebug.read_video(video, gs, fps, n, cfg.output.hz, ocr=ocr, stride=stride))
 
 
 def load_pbp(video: Path, cfg: Config, bug: Optional[dict]) -> Optional[tuple]:
@@ -273,19 +304,24 @@ def write(result: Result, video: Path, out_dir: Path, cfg: Config) -> None:
         import cv2
         cv2.imwrite(str(out_dir / "teams.jpg"), teams.team_sheet(result.teams, result.tracks, result.remap, names))
     if result.game is not None:
-        write_game(result.game, video, out_dir)
+        write_game(result.game, video, out_dir, result.stride)
     log.info("\n%s", diagnostics.report(result.diagnostics))
     if cfg.output.write_video:
-        from .render import render_video
-        render_video(video, out_dir / f"{video.stem}_tracked.mp4", result.tracks, result.remap, result.team_of,
-                     result.positions, result.ball, get_court(cfg.court.standard),
-                     teams.team_bgr(result.team_colors), result.fps, tracking=result.tracking, hz=cfg.output.hz,
-                     events=result.events, possession=result.possession, team_names=names,
-                     game=result.game)
+        render(result, video, out_dir / f"{video.stem}_tracked.mp4", cfg)
     log.info("Wrote %s", out_dir)
 
 
-def write_game(game: gamestate.GameState, video: Path, out_dir: Path) -> None:
+def render(result: Result, video: Path, path: Path, cfg: Config) -> None:
+    """The annotated video (render.py): ids, team colours, speed and acceleration, the ball,
+    possession, events, the game state and a minimap. H.264 when ffmpeg is available."""
+    from .render import render_video
+    render_video(video, path, result.tracks, result.remap, result.team_of, result.positions, result.ball,
+                 get_court(cfg.court.standard), teams.team_bgr(result.team_colors), result.fps,
+                 tracking=result.tracking, hz=cfg.output.hz, events=result.events, possession=result.possession,
+                 team_names=cfg.output.team_names, game=result.game, stride=result.stride)
+
+
+def write_game(game: gamestate.GameState, video: Path, out_dir: Path, stride: int = 1) -> None:
     """game_state.csv (one row per sample), game.json (teams, game id, how well the bug was read),
     pbp_aligned.csv (the official play-by-play with video times), scorebug_layout.png."""
     game.table.to_csv(out_dir / "game_state.csv", index=False)
@@ -297,5 +333,5 @@ def write_game(game: gamestate.GameState, video: Path, out_dir: Path) -> None:
         from .scorebug import draw_layout
         shown = game.table.frame[game.table.bug_visible.astype(bool)]
         f = int(shown.iloc[len(shown) // 2]) if len(shown) else 0
-        for _, img in iter_frames_at(video, [f]):
+        for _, img in iter_frames_at(video, [f], stride):
             cv2.imwrite(str(out_dir / "scorebug_layout.png"), draw_layout(img, game.layout))

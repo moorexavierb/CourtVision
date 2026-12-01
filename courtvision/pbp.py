@@ -31,6 +31,8 @@ import gzip
 import json
 import logging
 import re
+import urllib.error
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Optional
@@ -46,6 +48,8 @@ LIVE_URL = "https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_{game
 STATS_URL = "https://stats.nba.com/stats/playbyplayv3?GameID={game_id}&StartPeriod=0&EndPeriod=0"
 SCOREBOARD_URL = "https://stats.nba.com/stats/scoreboardv2?DayOffset=0&GameDate={date}&LeagueID=00"
 SCHEDULE_URL = "https://cdn.nba.com/static/json/staticData/scheduleLeagueV2.json"
+GAMES_PAGE_URL = "https://www.nba.com/games?date={date}"
+GAME_LINK = re.compile(r"/game/([a-z]{3})-vs-([a-z]{3})-(00\d{8})")   # NBA.com game address: away-vs-home-id
 HEADERS = {   # what a browser on NBA.com sends; NBA Stats refuses requests without them
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
                   "Chrome/131.0 Safari/537.36",
@@ -95,18 +99,44 @@ def date_in_text(text: str) -> Optional[dt.date]:
     return None
 
 
+_DOWN: set[str] = set()   # hosts that did not answer this session: not asked again
+
+
+def _fetch(url: str, timeout: float, headers: Optional[dict] = None) -> bytes:
+    host = urllib.parse.urlsplit(url).netloc
+    if host in _DOWN:
+        raise ConnectionError(f"{host} did not answer earlier")
+    req = urllib.request.Request(url, headers=headers or HEADERS)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = r.read()
+            if r.headers.get("Content-Encoding", "") == "gzip" or data[:2] == b"\x1f\x8b":
+                data = gzip.decompress(data)
+    except urllib.error.HTTPError:
+        raise                      # the host answers (a missing game, a refused request): ask again later
+    except (urllib.error.URLError, TimeoutError, OSError):
+        _DOWN.add(host)            # blocked or timing out: skip this host for the rest of the run
+        raise
+    return data
+
+
 def _get(url: str, timeout: float) -> dict:
-    req = urllib.request.Request(url, headers=HEADERS)
-    with urllib.request.urlopen(req, timeout=timeout) as r:
-        data = r.read()
-        if r.headers.get("Content-Encoding", "") == "gzip" or data[:2] == b"\x1f\x8b":
-            data = gzip.decompress(data)
-    return json.loads(data.decode("utf-8"))
+    return json.loads(_fetch(url, timeout).decode("utf-8"))
+
+
+def games_in_page(html: str) -> list[dict]:
+    """[{game_id, away, home}] from the game addresses linked in an NBA.com page."""
+    out, seen = [], set()
+    for away, home, gid in GAME_LINK.findall(html):
+        if gid not in seen:
+            seen.add(gid)
+            out.append({"game_id": gid, "away": away.upper(), "home": home.upper()})
+    return out
 
 
 def games_on(date: dt.date, timeout: float = 20) -> list[dict]:
-    """[{game_id, away, home}] of every NBA game on a date (NBA Stats scoreboard; the NBA.com
-    schedule for the current season as a fallback)."""
+    """[{game_id, away, home}] of every NBA game on a date: the NBA Stats scoreboard, then NBA.com's
+    games page for the date (its game addresses hold the ids), then the current season's schedule."""
     try:
         js = _get(SCOREBOARD_URL.format(date=date.isoformat()), timeout)
         rs = {r["name"]: r for r in js["resultSets"]}["GameHeader"]
@@ -119,6 +149,14 @@ def games_on(date: dt.date, timeout: float = 20) -> list[dict]:
         return out
     except Exception as e:  # noqa: BLE001 - any network or format problem: try the next source
         log.info("NBA Stats scoreboard for %s: %s", date, e)
+    try:
+        html = _fetch(GAMES_PAGE_URL.format(date=date.isoformat()), timeout,
+                      {**HEADERS, "Accept": "text/html,application/xhtml+xml"}).decode("utf-8", "replace")
+        out = games_in_page(html)
+        if out:
+            return out
+    except Exception as e:  # noqa: BLE001
+        log.info("NBA.com games page for %s: %s", date, e)
     try:
         js = _get(SCHEDULE_URL, timeout)
         out = []

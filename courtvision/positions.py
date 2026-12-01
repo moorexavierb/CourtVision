@@ -37,18 +37,33 @@ from .court import CourtSpec, apply_h
 
 def project(tracks: pd.DataFrame, homographies: list[Optional[np.ndarray]], court: CourtSpec) -> pd.DataFrame:
     """Player rows of the tracks table with raw court positions (x_m, y_m) added."""
-    players = tracks[tracks.role == "player"]
-    parts = []
-    for f, g in players.groupby("frame"):
-        H = homographies[f] if f < len(homographies) else None
-        if H is None:
-            continue
-        feet = np.column_stack([(g.x1 + g.x2) / 2, g.y2])
-        xy = apply_h(H, feet)
-        g = g.assign(x_m=xy[:, 0], y_m=xy[:, 1])
-        parts.append(g[[court.in_bounds(x, y) for x, y in xy]])
+    players = tracks[tracks.role == "player"].sort_values("frame", kind="stable")
     cols = list(tracks.columns) + ["x_m", "y_m"]
-    return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame(columns=cols)
+    Hs = stack_homographies(homographies)
+    f = players.frame.to_numpy(int)
+    ok = f < len(Hs)
+    if not len(players) or not ok.any():
+        return pd.DataFrame(columns=cols)
+    Hf = Hs[np.clip(f, 0, len(Hs) - 1)]                      # (N, 3, 3), NaN where the frame has no mapping
+    feet = np.column_stack([(players.x1 + players.x2).to_numpy(float) / 2, players.y2.to_numpy(float),
+                            np.ones(len(players))])
+    p = np.einsum("nij,nj->ni", Hf, feet)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        xy = p[:, :2] / p[:, 2:3]
+    m = 1.5   # court.in_bounds margin
+    keep = ok & ~np.isnan(xy[:, 0]) & (xy[:, 0] >= -m) & (xy[:, 0] <= court.length + m) \
+        & (xy[:, 1] >= -m) & (xy[:, 1] <= court.width + m)
+    out = players[keep].assign(x_m=xy[keep, 0], y_m=xy[keep, 1])
+    return out.reset_index(drop=True)[cols]
+
+
+def stack_homographies(homographies: list[Optional[np.ndarray]]) -> np.ndarray:
+    """(n, 3, 3) array of per-frame homographies, NaN for frames without one."""
+    out = np.full((len(homographies), 3, 3), np.nan)
+    for t, H in enumerate(homographies):
+        if H is not None:
+            out[t] = H
+    return out
 
 
 def relink(pos: pd.DataFrame, team_of: dict[int, int], fps: float, max_gap_s: float = 1.0,
@@ -61,27 +76,41 @@ def relink(pos: pd.DataFrame, team_of: dict[int, int], fps: float, max_gap_s: fl
     for tid, g in pos.sort_values("frame").groupby("track_id"):
         xy = g[["x_m", "y_m"]].to_numpy()
         ends[tid] = (g.frame.iloc[0], g.frame.iloc[-1], np.median(xy[:5], 0), np.median(xy[-5:], 0))
+    # Candidate links: only tracks that start within max_gap_s after a track ends can continue it,
+    # so each track is compared with that window of tracks (sorted by start), not with every track:
+    # a full game has ~10,000 tracks.
+    ids = list(ends)
+    firsts = np.array([ends[t][0] for t in ids])
+    order = np.argsort(firsts, kind="stable")
+    sorted_first = firsts[order]
+    max_gap = max_gap_s * fps
     cands = []
-    for a, (_, a_last, _, a_end) in ends.items():
-        for b, (b_first, _, b_start, _) in ends.items():
+    for a in ids:
+        _, a_last, _, a_end = ends[a]
+        lo, hi_ = np.searchsorted(sorted_first, [a_last, a_last + max_gap], side="right")
+        for k in order[lo:hi_]:
+            b = ids[k]
+            b_first, _, b_start, _ = ends[b]
             if a == b or team_of.get(a, -1) != team_of.get(b, -1):
                 continue
             gap = b_first - a_last
-            if gap <= 0 or gap > max_gap_s * fps:
+            if gap <= 0 or gap > max_gap:
                 continue
             reach = slack_m + max_speed_mps * gap / fps
             dist = float(np.hypot(*(b_start - a_end)))
             if dist <= reach:
-                cands.append((dist / reach + gap / (max_gap_s * fps), a, b))
+                cands.append((dist / reach + gap / max_gap, a, b))
     nxt, prv = {}, {}
-    if cands:
-        # Maximum-weight matching: as many links as possible, then the cheapest set. Every allowed
-        # link has cost < 2, so cost - 10 is always worth taking; disallowed pairs stay at 0.
-        heads = sorted({a for _, a, _ in cands})
-        tails = sorted({b for _, _, b in cands})
+    # Maximum-weight matching: as many links as possible, then the cheapest set. Every allowed link
+    # has cost < 2, so cost - 10 is always worth taking; disallowed pairs stay at 0. Solved per
+    # connected group of candidate links (the optimum is the same, and a full game's single
+    # matrix would be 10,000 x 10,000).
+    for group in _link_groups(cands):
+        heads = sorted({a for _, a, _ in group})
+        tails = sorted({b for _, _, b in group})
         hi, ti = {a: i for i, a in enumerate(heads)}, {b: j for j, b in enumerate(tails)}
         W = np.zeros((len(heads), len(tails)))
-        for c, a, b in cands:
+        for c, a, b in group:
             W[hi[a], ti[b]] = c - 10.0
         for i, j in zip(*linear_sum_assignment(W)):
             if W[i, j] < 0:
@@ -93,6 +122,26 @@ def relink(pos: pd.DataFrame, team_of: dict[int, int], fps: float, max_gap_s: fl
             root = prv[root]
         remap[int(tid)] = int(root)
     return remap
+
+
+def _link_groups(cands: list) -> list[list]:
+    """Candidate links (cost, head, tail) split into groups that share no head and no tail."""
+    parent: dict = {}
+
+    def find(x):
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for _, a, b in cands:
+        ra, rb = find(("h", a)), find(("t", b))
+        if ra != rb:
+            parent[ra] = rb
+    groups: dict = {}
+    for c in cands:
+        groups.setdefault(find(("h", c[1])), []).append(c)
+    return list(groups.values())
 
 
 def _segments(frames: np.ndarray, observed: np.ndarray, limit: int, cuts: np.ndarray) -> np.ndarray:

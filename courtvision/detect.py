@@ -44,7 +44,8 @@ def detect_objects(frames: Iterable[np.ndarray], model_path: str, cfg: Detection
     rows, f = [], 0
     with tqdm(total=total, desc="detect") as bar:
         for batch in _batches(frames, cfg.batch_size):
-            for res in model.predict(batch, imgsz=cfg.imgsz, conf=min_conf, device=device, verbose=False):
+            for res in model.predict(batch, imgsz=cfg.imgsz, conf=min_conf, device=device, verbose=False,
+                                     half=_half(cfg, device)):
                 b = res.boxes
                 for (x1, y1, x2, y2), c, k in zip(b.xyxy.cpu().numpy(), b.conf.cpu().numpy(), b.cls.cpu().numpy()):
                     role = roles.get(int(k))
@@ -54,6 +55,17 @@ def detect_objects(frames: Iterable[np.ndarray], model_path: str, cfg: Detection
                 f += 1
             bar.update(len(batch))
     return pd.DataFrame(rows, columns=DET_COLUMNS)
+
+
+def _half(cfg: Detection, device) -> bool:
+    """Half precision only where it helps: a CUDA GPU (Ultralytics ignores it on the CPU anyway)."""
+    if not getattr(cfg, "half", False) or (device is not None and "cuda" not in str(device) and not str(device).isdigit()):
+        return False
+    try:
+        import torch
+        return bool(torch.cuda.is_available())
+    except ImportError:
+        return False
 
 
 def detect_keypoints(frames: Iterable[np.ndarray], model_path: str, cfg: Court, device=None,

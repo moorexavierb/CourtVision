@@ -45,32 +45,42 @@ def track_people(dets: pd.DataFrame, n_frames: int, fps: float, motion: Optional
     def new_tracker():
         return sv.ByteTrack(lost_track_buffer=track_buffer, frame_rate=int(round(fps)))
 
-    people = dets[dets.role.isin(["player", "referee"])]
-    by_frame = {f: g for f, g in people.groupby("frame")}
+    people = dets[dets.role.isin(["player", "referee"])].sort_values("frame", kind="stable")
+    # Plain arrays and one slice per frame: a full game has ~200,000 frames, and a pandas group per
+    # frame (or a row lookup per box) costs more than the tracker itself.
+    frames = people.frame.to_numpy(int)
+    xyxy_all = people[["x1", "y1", "x2", "y2"]].to_numpy(float)
+    conf_all = people.conf.to_numpy(float)
+    is_ref = (people.role == "referee").to_numpy()
+    lo = np.searchsorted(frames, np.arange(n_frames), side="left")
+    hi = np.searchsorted(frames, np.arange(n_frames), side="right")
     cuts = set(cuts or [])
     tracker, C, offset, max_id = new_tracker(), np.eye(3), 0, 0
-    rows = []
+    out_frame, out_id, out_row = [], [], []
     for t in range(n_frames):
         if t in cuts:  # new shot: fresh tracker, fresh ids, new reference frame
             tracker, C, offset = new_tracker(), np.eye(3), max_id
         elif motion is not None and t < len(motion) and motion[t] is not None:
             C = C @ np.linalg.inv(motion[t])
             C /= C[2, 2]
-        g = by_frame.get(t)
-        if g is None or g.empty:
+        a, b = lo[t], hi[t]
+        if a == b:
             tracker.update_with_detections(sv.Detections.empty())
             continue
-        xyxy = g[["x1", "y1", "x2", "y2"]].to_numpy(float)
-        det = sv.Detections(xyxy=warp_boxes(xyxy, C), confidence=g.conf.to_numpy(float),
-                            class_id=(g.role == "referee").to_numpy().astype(int),
-                            data={"idx": np.arange(len(g))})
+        det = sv.Detections(xyxy=warp_boxes(xyxy_all[a:b], C), confidence=conf_all[a:b],
+                            class_id=is_ref[a:b].astype(int), data={"idx": np.arange(a, b)})
         out = tracker.update_with_detections(det)
         for tid, i in zip(out.tracker_id, out.data.get("idx", [])):
             gid = int(tid) + offset
             max_id = max(max_id, gid)
-            r = g.iloc[int(i)]
-            rows.append((t, gid, r.role, r.x1, r.y1, r.x2, r.y2, r.conf))
-    tracks = pd.DataFrame(rows, columns=TRACK_COLUMNS)
+            out_frame.append(t)
+            out_id.append(gid)
+            out_row.append(int(i))
+    rows = np.asarray(out_row, int)
+    tracks = pd.DataFrame({"frame": np.asarray(out_frame, int), "track_id": np.asarray(out_id, int),
+                           "role": np.where(is_ref[rows], "referee", "player") if len(rows) else [],
+                           "x1": xyxy_all[rows, 0], "y1": xyxy_all[rows, 1], "x2": xyxy_all[rows, 2],
+                           "y2": xyxy_all[rows, 3], "conf": conf_all[rows]}, columns=TRACK_COLUMNS)
     return vote_roles(tracks)
 
 

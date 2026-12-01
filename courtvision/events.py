@@ -46,6 +46,7 @@ Events table, one row per event:
 """
 from __future__ import annotations
 
+from bisect import bisect_left, bisect_right
 from typing import Optional
 
 import numpy as np
@@ -202,9 +203,11 @@ def detect_events(ball: pd.DataFrame, dets: pd.DataFrame, positions: pd.DataFram
 
     # Possession from control runs, labelled by what happened between them.
     runs = control_runs(holder, team_of, max(1, int(round(cfg.min_control_s * fps))))
+    shots.sort(key=lambda sh: sh["frame"])    # stable: a stretch's extra makes stay after its shot
+    shot_frames = [sh["frame"] for sh in shots]
     current, since = NO_TEAM, 0
     for s, e, team in runs:
-        between = [sh for sh in shots if since <= sh["frame"] < s]
+        between = shots[bisect_left(shot_frames, since):bisect_left(shot_frames, s)]
         if team != current:
             if current != NO_TEAM:
                 if any(sh["made"] and sh["team"] in (current, NO_TEAM) for sh in between):
@@ -231,14 +234,17 @@ def detect_events(ball: pd.DataFrame, dets: pd.DataFrame, positions: pd.DataFram
     cut_arr = np.asarray(sorted(cuts), int)
     confirm = int(round(cfg.confirm_window_s * fps))
     prev_make = None
+    run_starts = [r[0] for r in runs]
     for sh in shots:
         sh["confirmed"] = sh["replay_suspect"] = False
         if not sh["made"]:
             continue
-        nxt = [r for r in runs if sh["frame"] < r[0] <= sh["frame"] + confirm]
+        k = bisect_right(run_starts, sh["frame"])
+        nxt = [runs[k]] if k < len(runs) and runs[k][0] <= sh["frame"] + confirm else []
         sh["confirmed"] = bool(nxt) and nxt[0][2] != sh["team"] and sh["team"] != NO_TEAM
         if prev_make is not None and prev_make["team"] == sh["team"]:
-            other_between = any(prev_make["frame"] < r[0] < sh["frame"] and r[2] != sh["team"] for r in runs)
+            other_between = any(r[2] != sh["team"] for r in
+                                runs[bisect_right(run_starts, prev_make["frame"]):bisect_left(run_starts, sh["frame"])])
             cut_between = bool(((cut_arr > prev_make["frame"]) & (cut_arr <= sh["frame"])).any())
             sh["replay_suspect"] = (not other_between) and cut_between
         prev_make = sh
