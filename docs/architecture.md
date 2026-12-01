@@ -8,9 +8,9 @@ what the tests run, on synthetic clips with a known camera.
 
 ```
 run(video)
-  detect.detect_objects      boxes: frame, role (player, referee, ball, hoop), x1 y1 x2 y2, conf   cached
-  detect.detect_keypoints    (frames, 18, 3) court landmarks                                         cached
-  camera.estimate_motion     frame-to-frame camera motion, candidate cuts                            cached
+  detect.detect_objects      boxes: frame, role (player, referee, ball, hoop), x1 y1 x2 y2, conf   cached in pieces
+  detect.detect_keypoints    (frames, 18, 3) court landmarks                                         cached in pieces
+  camera.estimate_motion     frame-to-frame camera motion, candidate cuts                            cached in pieces
   scorebug.read_video        score bug layout, its fields' text at every 10 Hz sample (OCR)         cached
   pipeline.load_pbp          the game's official play-by-play from NBA.com, when the game is known   cached
 analyze(...)
@@ -24,6 +24,14 @@ analyze(...)
   pipeline.build_game_state  period, clocks, score, timeouts per sample (gamestate.py, pbp.merge)
   diagnostics                one number per stage, plus a per-frame table
 ```
+
+Long videos (`video.py`): frames faster than `video.max_fps` are processed at every 2nd frame
+(`frame_stride`; frame t is raw frame t x stride everywhere), and the three model passes run in
+pieces of `video.chunk_s` seconds (`cached_chunks`): each piece is saved when done, a rerun skips
+saved pieces (camera motion hands its state, the last frame and the screen-graphics statistics,
+from one piece to the next, so the pieces equal one pass), and the finished pass is merged into
+one cache file. `batch.py` runs a folder of full games (resumable, a failed game noted and
+skipped) and `excel.py` writes each game's workbook from its output folder.
 
 ## Detection (`detect.py`)
 
@@ -151,6 +159,11 @@ sample per 0.1 s). A sample is left out when the observations around it are more
 apart, so gaps are never papered over. `coverage` reports players per sample, the share of
 samples with all ten players, and the ball's share by how it was placed.
 
+`wide_table` (tracking_wide.csv, the workbook's tracking sheet) puts each sample on one row with
+ten player slots (a1..a5 for team 0, b1..b5 for team 1): `assign_slots` keeps a player in his
+slot while he is seen in consecutive samples and gives a new id the lowest free slot. One column
+block per player id would not scale: ids restart at every cut, thousands per full game.
+
 ## Speed and acceleration (`kinematics.py`)
 
 On each object's 10 Hz path, split at missing samples, cuts and relink seams: a Savitzky-Golay
@@ -211,8 +224,9 @@ before the gap follows its own reads.
 
 **Play-by-play** (`pbp.py`): the game id comes from `game_state.game_id` (an id or an NBA.com
 game URL), an id in the file name, or a date and two teams in the file name (or the bug's team
-codes), looked up in the NBA Stats scoreboard (`GAMECODE` "20160619/CLEGSW"), or the NBA.com
-schedule. Sources, tried in order and cached as `pbp_<id>.json` in `output.cache_dir`: the NBA.com
+codes), looked up in the NBA Stats scoreboard (`GAMECODE` "20160619/CLEGSW"), NBA.com's games page for
+the date (`www.nba.com/games?date=…` links each game as `/game/<away>-vs-<home>-<id>`), or the
+NBA.com schedule. A host that does not answer is not asked again in that run. Sources, tried in order and cached as `pbp_<id>.json` in `output.cache_dir`: the NBA.com
 live data feed (`cdn.nba.com/static/json/liveData/playbyplay/playbyplay_<id>.json`) and NBA Stats
 `playbyplayv3` (stats.nba.com; blocks many cloud servers, so `game_state.pbp_file` takes a saved
 JSON of either). Both are normalised into one table; home and away follow from which score rose

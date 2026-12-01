@@ -1,0 +1,384 @@
+"""Full games: the batch runner (which videos, which game, resuming), the Excel workbook, the
+resumable model passes, frame strides, and the stages rewritten to scale to a 2-hour game, each
+checked against the simple version it replaced."""
+import datetime as dt
+import json
+
+import numpy as np
+import pandas as pd
+import pytest
+from scipy.optimize import linear_sum_assignment
+
+from courtvision import batch
+from courtvision.ball import NO_HOLDER, hand_points, holders
+from courtvision.camera import estimate_motion
+from courtvision.positions import relink
+from courtvision.video import cached, cached_chunks, frame_stride, iter_frames, iter_frames_at, save_video, video_info
+from scene import pan_sequence, render, floor_texture
+
+TITLE = "Cavaliers vs Warriors | 2016 NBA Finals Game 7 | NBA Classic Game | June 19, 2016"
+
+
+# ------------------------------------------------------------------ which videos, which game
+
+def _video(path, n=12, fps=10.0):
+    save_video((np.full((48, 64, 3), 10 * i, np.uint8) for i in range(n)), path, fps)
+    return path
+
+
+def test_find_games_keeps_full_length_source_videos_only(tmp_path):
+    for name in ["02_b.mp4", "01_a.mp4", "01_a_tracked.mp4", "c.mp4.part", "notes.txt"]:
+        _video(tmp_path / name) if name.endswith(".mp4") else (tmp_path / name).write_text("x")
+    (tmp_path / "sub").mkdir()
+    _video(tmp_path / "sub" / "lebron_block.mp4")
+    assert [p.name for p in batch.find_games(tmp_path, min_minutes=0.01)] == ["01_a.mp4", "02_b.mp4"]
+    assert batch.find_games(tmp_path) == []            # 1.2 s videos are not games
+    assert batch.find_games(tmp_path / "missing") == []
+
+
+def test_title_parsing():
+    slug = "07_" + batch.slug(TITLE)
+    for text in (TITLE, slug):
+        assert batch.teams_in_order(text) == ["CLE", "GSW"]
+    assert batch.date_from_text(TITLE) == dt.date(2016, 6, 19)
+    assert batch.teams_in_order("Thunder at Spurs, CLE fans") == ["OKC", "SAS", "CLE"]
+    assert batch.teams_in_order("what was the min score") == []           # lower-case words are not codes
+    assert batch.safe_name('a/b: "c"?') == "a b c"
+
+
+def test_prepare_names_games_picks_videos_and_keeps_hand_edits(tmp_path):
+    vids = tmp_path / "videos"
+    vids.mkdir()
+    paths = [_video(vids / f"{i:02d}_{batch.slug(t)}.mp4") for i, t in enumerate(
+        [TITLE, "Raptors vs Bucks Game 6 | 2019 ECF | May 25, 2019", "Heat vs Celtics Game 7",
+         "Lakers vs Heat | 2020 NBA Finals Game 6 | October 11, 2020", "Nuggets vs Heat Game 5 2023 Finals"])]
+    (vids / "_games.json").write_text(json.dumps({paths[2].name: {"title": "Heat vs Celtics | Game 7 | May 29, 2023",
+                                                                 "date": "2023-05-29"}}))
+    out = tmp_path / "out"
+    games = batch.prepare(paths, out, n_videos=3, seed=1, youtube=False, lookup_ids=False)
+    assert [g.label for g in games][:4] == ["2016-06-19 CLE vs GSW", "2019-05-25 TOR vs MIL",
+                                            "2023-05-29 MIA vs BOS", "2020-10-11 LAL vs MIA"]
+    assert games[4].date is None and games[4].teams == "DEN MIA" and "no date" in games[4].game_id_source
+    assert sum(g.marked_up_video for g in games) == 3
+    picked = [g.marked_up_video for g in games]
+    table = pd.read_csv(out / "games.csv", dtype=str, keep_default_na=False)
+    assert len(table) == 5 and list(table.columns) == batch.COLUMNS
+    # A game id pasted by hand (an nba.com address) is kept, and so are the picks.
+    table.loc[0, "game_id"] = "https://www.nba.com/game/cle-vs-gsw-0041500407"
+    table.loc[4, "date"] = "2023-06-12"
+    table.to_csv(out / "games.csv", index=False)
+    again = batch.prepare(paths, out, n_videos=3, seed=99, youtube=False, lookup_ids=False)
+    assert again[0].game_id == "0041500407" and again[0].game_id_source == "games.csv"
+    assert again[4].date == "2023-06-12" and [g.marked_up_video for g in again] == picked
+
+
+def test_run_all_resumes_and_survives_a_failure(tmp_path, monkeypatch):
+    paths = [_video(tmp_path / f"{i:02d}_game.mp4") for i in range(3)]
+    out = tmp_path / "out"
+    games = batch.prepare(paths, out, n_videos=1, seed=0, youtube=False, lookup_ids=False)
+    calls = []
+
+    def fake(g, cfg, out_root, render):
+        calls.append(g.file)
+        if g.file == "01_game.mp4" and calls.count(g.file) == 1:
+            raise RuntimeError("CUDA out of memory")
+        (out_root / f"{g.label}.xlsx").write_text("x")
+        g.excel, g.status = f"{g.label}.xlsx", "done"
+        if render:
+            (out_root / f"{g.label}.mp4").write_text("x")
+            g.video = f"{g.label}.mp4"
+        return {"file": g.file}
+
+    monkeypatch.setattr(batch, "run_one", fake)
+    last_game, last = batch.run_all(games, None, out)
+    assert calls == ["00_game.mp4", "01_game.mp4", "02_game.mp4"] and last == {"file": "02_game.mp4"}
+    assert [g.status for g in games] == ["done", "failed", "done"] and "out of memory" in games[1].error
+    assert (out / "data" / games[1].label / "error.txt").exists()
+    # The rerun (a new session reads games.csv) only does the failed game.
+    games = batch.prepare(paths, out, n_videos=1, youtube=False, lookup_ids=False)
+    batch.run_all(games, None, out)
+    assert calls[3:] == ["01_game.mp4"] and all(g.status == "done" for g in games)
+    # A low drive stops before starting a game.
+    (out / games[0].excel).unlink()
+    games = batch.prepare(paths, out, n_videos=1, youtube=False, lookup_ids=False)
+    batch.run_all(games, None, out, min_free_gb=1e12)
+    assert len(calls) == 4
+
+
+def test_game_ids_come_from_nba_com_when_stats_is_blocked(tmp_path, monkeypatch):
+    """stats.nba.com does not answer some cloud machines: the games page on www.nba.com links each
+    game as /game/<away>-vs-<home>-<id>, and a host that timed out is not asked again."""
+    import urllib.error
+    from courtvision import pbp
+    html = ('<a href="/game/bos-vs-lal-0040900407">Game 7</a><a href="/game/bos-vs-lal-0040900407/box-score">'
+            '</a><a href="https://www.nba.com/game/orl-vs-lal-0040800405">x</a>')
+    assert pbp.games_in_page(html) == [{"game_id": "0040900407", "away": "BOS", "home": "LAL"},
+                                       {"game_id": "0040800405", "away": "ORL", "home": "LAL"}]
+    asked = []
+
+    class Reply:
+        headers = {}
+
+        def __init__(self, body):
+            self.body = body
+
+        def read(self):
+            return self.body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout):
+        asked.append(req.full_url)
+        if "stats.nba.com" in req.full_url:
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        return Reply(html.encode() if "date=2010-06-17" in req.full_url else b"<html></html>")
+    monkeypatch.setattr(pbp, "_DOWN", set())
+    monkeypatch.setattr(pbp.urllib.request, "urlopen", urlopen)
+    assert pbp.find_game_id(dt.date(2010, 6, 17), ["LAL", "BOS"]) == "0040900407"
+    assert pbp.find_game_id(dt.date(2010, 6, 17), ["LAL", "BOS"]) == "0040900407"
+    assert sum("stats.nba.com" in u for u in asked) == 1          # timed out once, then skipped
+    assert batch.scoreboard_reachable() is False                  # 2016-06-19: no game in our fake page
+    monkeypatch.setattr(batch, "scoreboard_reachable", lambda timeout=20: True)
+    video = _video(tmp_path / "Celtics vs Lakers Game 7 2010 NBA Finals.mp4")
+    (tmp_path / "_games.json").write_text(json.dumps({video.name: {
+        "title": "Celtics vs Lakers | 2010 NBA Finals Game 7 | June 17, 2010", "date": "2010-06-17"}}))
+    g, = batch.prepare([video], tmp_path / "out", n_videos=0, youtube=False)
+    assert g.game_id == "0040900407" and g.game_id_source.startswith("NBA scoreboard 2010-06-17")
+
+
+# ------------------------------------------------------------------ resumable passes, strides
+
+def test_chunked_pass_resumes_after_a_disconnect_and_matches_one_pass(tmp_path):
+    video = _video(tmp_path / "v.mp4", n=10)
+    data = np.arange(23)
+    seen_prev = []
+
+    def part(start, count, prev, fail_at=None):
+        if fail_at is not None and start >= fail_at:
+            raise ConnectionError("runtime disconnected")
+        seen_prev.append(None if prev is None else int(prev[-1]))
+        chunk = data[start:start + count]
+        return chunk, len(chunk)
+
+    with pytest.raises(ConnectionError):
+        cached_chunks(tmp_path, video, "stage", "s", lambda s, c, p: part(s, c, p, fail_at=10), np.concatenate, 5)
+    assert len(list(tmp_path.glob("v_stage_*_part*.pkl"))) == 2          # frames 0-9 kept
+    seen_prev.clear()
+    got = cached_chunks(tmp_path, video, "stage", "s", part, np.concatenate, 5)
+    assert np.array_equal(got, data) and seen_prev == [9, 14, 19]     # resumed at frame 10, previous part handed on
+    assert not list(tmp_path.glob("*part*")) and len(list(tmp_path.glob("v_stage_*.pkl"))) == 1
+    assert np.array_equal(cached_chunks(tmp_path, video, "stage", "s", None, None, 5), data)   # finished: one file
+    assert np.array_equal(cached_chunks(None, video, "stage", "s", part, np.concatenate, 5), data)
+
+
+def test_cut_short_cache_file_is_recomputed(tmp_path):
+    video = _video(tmp_path / "v.mp4", n=3)
+    assert cached(tmp_path, video, "x", 1, lambda: [1, 2]) == [1, 2]
+    path = next(tmp_path.glob("v_x_*.pkl"))
+    path.write_bytes(path.read_bytes()[:5])                            # a disconnect while writing
+    assert cached(tmp_path, video, "x", 1, lambda: [3]) == [3]
+
+
+def test_frame_stride_and_starting_mid_video(tmp_path):
+    assert [frame_stride(f, 30) for f in (29.97, 30, 50, 59.94, 60, 120)] == [1, 1, 1, 2, 2, 4]
+    assert frame_stride(59.94, 0) == 1
+    video = _video(tmp_path / "v.mp4", n=10, fps=20)
+    fps, n, _ = video_info(video, 2)
+    assert fps == 10 and n == 5
+    lum = lambda frames: [int(round(f.mean() / 10)) for f in frames]
+    assert lum(iter_frames(video, 2)) == [0, 2, 4, 6, 8]
+    assert lum(iter_frames(video, 2, start=2)) == [4, 6, 8] and lum(iter_frames(video, 1, start=7)) == [7, 8, 9]
+    got = list(iter_frames_at(video, [3, 1], 2))
+    assert [f for f, _ in got] == [1, 3] and lum(img for _, img in got) == [2, 6]
+
+
+def test_camera_motion_in_pieces_equals_one_pass():
+    tex = floor_texture()
+    frames = [render(P, tex) for P in pan_sequence(24)]
+    frames[12] = frames[12][:, ::-1].copy()                              # a cut
+    one, cuts = estimate_motion(iter(frames))
+    st, parts, pcuts = {}, [], []
+    for a in range(0, 24, 7):
+        m, c = estimate_motion(iter(frames[a:a + 7]), state=st)
+        parts += m
+        pcuts += c
+    assert pcuts == cuts and len(parts) == len(one) and st["t"] == 24
+    assert all((x is None and y is None) or np.allclose(x, y) for x, y in zip(parts, one))
+
+
+# ------------------------------------------------------------------ rewritten stages vs the originals
+
+def _relink_reference(pos, team_of, fps, max_gap_s=1.0, max_speed_mps=7.0, slack_m=1.0):
+    """positions.relink before full games: every pair of tracks, one assignment matrix."""
+    ends = {}
+    for tid, g in pos.sort_values("frame").groupby("track_id"):
+        xy = g[["x_m", "y_m"]].to_numpy()
+        ends[tid] = (g.frame.iloc[0], g.frame.iloc[-1], np.median(xy[:5], 0), np.median(xy[-5:], 0))
+    cands = []
+    for a, (_, a_last, _, a_end) in ends.items():
+        for b, (b_first, _, b_start, _) in ends.items():
+            if a == b or team_of.get(a, -1) != team_of.get(b, -1):
+                continue
+            gap = b_first - a_last
+            if gap <= 0 or gap > max_gap_s * fps:
+                continue
+            reach = slack_m + max_speed_mps * gap / fps
+            dist = float(np.hypot(*(b_start - a_end)))
+            if dist <= reach:
+                cands.append((dist / reach + gap / (max_gap_s * fps), a, b))
+    prv = {}
+    if cands:
+        heads, tails = sorted({a for _, a, _ in cands}), sorted({b for _, _, b in cands})
+        hi, ti = {a: i for i, a in enumerate(heads)}, {b: j for j, b in enumerate(tails)}
+        W = np.zeros((len(heads), len(tails)))
+        for c, a, b in cands:
+            W[hi[a], ti[b]] = c - 10.0
+        for i, j in zip(*linear_sum_assignment(W)):
+            if W[i, j] < 0:
+                prv[tails[j]] = heads[i]
+    remap = {}
+    for tid in prv:
+        root = tid
+        while root in prv:
+            root = prv[root]
+        remap[int(tid)] = int(root)
+    return remap
+
+
+def test_windowed_relink_matches_the_all_pairs_version():
+    rng = np.random.default_rng(3)
+    rows, team_of, tid = [], {}, 0
+    for start in rng.integers(0, 3000, 400):            # 400 short tracks, many breaks close in time
+        length = int(rng.integers(5, 60))
+        x0, y0 = rng.uniform(2, 26), rng.uniform(1, 14)
+        rows += [(int(start + k), tid, x0 + 0.03 * k, y0) for k in range(length)]
+        team_of[tid] = int(rng.integers(0, 2))
+        tid += 1
+    pos = pd.DataFrame(rows, columns=["frame", "track_id", "x_m", "y_m"])
+    got, want = relink(pos, team_of, 30.0, slack_m=3.0), _relink_reference(pos, team_of, 30.0, slack_m=3.0)
+    assert len(want) > 30 and got == want
+
+
+def _holders_reference(ball_px, tracks, remap, fps=30.0, hold_distance=0.35, max_rel_speed=1.5):
+    """ball.holders' per-frame loop before full games (without the hidden-ball fill, which is unchanged)."""
+    n = len(ball_px)
+    out = np.full(n, NO_HOLDER)
+    players = tracks[tracks.role == "player"]
+    by_frame = {f: g for f, g in players.groupby("frame")}
+    vel = {}
+    for tid, g in players.sort_values("frame").groupby("track_id"):
+        c = np.column_stack([(g.x1 + g.x2) / 2, (g.y1 + g.y2) / 2])
+        v = np.gradient(c, g.frame.to_numpy(), axis=0) if len(g) > 1 else np.zeros((1, 2))
+        vel.update({(int(f), int(tid)): x for f, x in zip(g.frame, v)})
+    centre = (ball_px[:, :2] + ball_px[:, 2:]) / 2
+    ball_v = np.gradient(centre, axis=0)
+    for f in range(n):
+        g = by_frame.get(f)
+        if g is None or np.isnan(centre[f, 0]):
+            continue
+        best, best_d = NO_HOLDER, np.inf
+        for r in g.itertuples():
+            h = max(r.y2 - r.y1, 1.0)
+            d = np.min(np.linalg.norm(hand_points((r.x1, r.y1, r.x2, r.y2)) - centre[f], axis=1)) / h
+            if r.x1 <= centre[f, 0] <= r.x2 and r.y1 <= centre[f, 1] <= r.y2:
+                d *= 0.5
+            rel = np.linalg.norm(ball_v[f] - vel.get((f, int(r.track_id)), 0)) * fps / h
+            if d <= hold_distance and not rel > max_rel_speed and d < best_d:
+                best, best_d = remap.get(int(r.track_id), int(r.track_id)), d
+        out[f] = best
+    return out
+
+
+def test_vectorised_holder_matches_the_per_frame_loop():
+    rng = np.random.default_rng(5)
+    n, rows = 400, []
+    base = rng.uniform(100, 900, (6, 2))
+    for f in range(n):
+        for k in range(6):
+            if rng.random() < 0.9:
+                x, y = base[k] + [2.0 * np.sin(f / 20 + k), 1.5 * f / 10]
+                rows.append((f, k + 10 * (f // 150), "player" if k < 5 else "referee", x - 20, y - 90, x + 20, y, 0.9))
+    tracks = pd.DataFrame(rows, columns=["frame", "track_id", "role", "x1", "y1", "x2", "y2", "conf"])
+    ball = np.full((n, 4), np.nan)
+    who = tracks[tracks.role == "player"].groupby("frame").first()
+    for f in range(n):
+        if f in who.index and rng.random() < 0.8:
+            r = who.loc[f]
+            cx, cy = r.x1 + rng.uniform(-5, 45), r.y1 + rng.uniform(10, 60)
+            ball[f] = (cx - 5, cy - 5, cx + 5, cy + 5)
+    remap = {13: 3, 11: 1}
+    want = _holders_reference(ball, tracks, remap)
+    got = holders(ball, tracks, remap, max_hidden=0)
+    assert (want != NO_HOLDER).sum() > 100 and np.array_equal(got, want)
+
+
+# ------------------------------------------------------------------ pipeline.run on a 60 fps "game", interrupted
+
+def _encoded_video(path, n, size=(320, 180), fps=60.0):
+    """Raw frame i shows i in two flat halves (i // 16 and i % 16, in steps of 16), so a stand-in
+    model can tell which frame it was given."""
+    def frames():
+        for i in range(n):
+            img = np.zeros((size[1], size[0], 3), np.uint8)
+            img[:, : size[0] // 2] = 16 * (i // 16) + 8
+            img[:, size[0] // 2:] = 16 * (i % 16) + 8
+            yield img
+    save_video(frames(), path, fps)
+    return path
+
+
+def _raw_index(img):
+    w = img.shape[1]
+    return int(round((img[:, : w // 2].mean() - 8) / 16)) * 16 + int(round((img[:, w // 2:].mean() - 8) / 16))
+
+
+def test_run_processes_every_other_frame_in_pieces_and_resumes(tmp_path, monkeypatch, broadcast_cam):
+    from test_pipeline import N, scene
+    from courtvision import detect, pipeline
+    from courtvision.config import Config
+
+    P, *_, size = broadcast_cam
+    dets, kps = scene(P)                                   # what the models "see" on processed frame p
+    video = _encoded_video(tmp_path / "game.mp4", 2 * N, size)   # 60 fps: processed at 30, frame p = raw 2p
+    seen, fail = [], {"after": None}
+
+    def fake_objects(frames, model, cfg, device=None, total=None):
+        rows = []
+        for local, img in enumerate(frames):
+            p = _raw_index(img) // 2
+            seen.append(p)
+            if fail["after"] is not None and len(seen) > fail["after"]:
+                raise ConnectionError("runtime disconnected")
+            rows.append(dets[dets.frame == p].assign(frame=local))
+        return pd.concat(rows, ignore_index=True) if rows else dets.iloc[:0]
+
+    def fake_keypoints(frames, model, cfg, device=None, batch_size=16, total=None):
+        out = [kps[_raw_index(img) // 2] for img in frames]
+        return np.stack(out) if out else np.zeros((0, 18, 3))
+
+    monkeypatch.setattr(detect, "detect_objects", fake_objects)
+    monkeypatch.setattr(detect, "detect_keypoints", fake_keypoints)
+    cfg = Config.load(None, output={"cache_dir": str(tmp_path / "stubs"), "write_video": False},
+                      video={"chunk_s": 1.0}, game_state={"enabled": False})   # pieces of 30 frames
+    fail["after"] = 70                                     # the runtime dies in the third piece
+    with pytest.raises(ConnectionError):
+        pipeline.run(video, cfg, tmp_path / "out")
+    assert len(list((tmp_path / "stubs").glob("game_detect_*_part*.pkl"))) == 2
+    fail["after"], seen[:] = None, []
+    r = pipeline.run(video, cfg, tmp_path / "out")
+    assert seen == list(range(60, N))                      # only the piece that was cut short is redone
+    assert r.stride == 2 and r.fps == 30.0 and len(r.homographies) == N
+    assert not list((tmp_path / "stubs").glob("*part*"))
+    pd.testing.assert_frame_equal(r.detections.reset_index(drop=True), dets.reset_index(drop=True), check_dtype=False)
+    # Same dataset as one uninterrupted pass with no pieces.
+    one = pipeline.run(video, Config.load(None, output={"cache_dir": None, "write_video": False},
+                                          video={"chunk_s": 0}, game_state={"enabled": False}), write_outputs=False)
+    pd.testing.assert_frame_equal(r.tracking, one.tracking)
+    # The marked-up video is drawn on the processed frames, at 30 fps.
+    pipeline.render(r, video, tmp_path / "marked.mp4", cfg)
+    fps, n, _ = video_info(tmp_path / "marked.mp4")
+    assert abs(fps - 30.0) < 0.01 and n == N

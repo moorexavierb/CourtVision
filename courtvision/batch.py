@@ -108,9 +108,26 @@ def teams_in_order(text: str) -> list[str]:
     return found
 
 
+_MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+
+
 def date_from_text(text: str) -> Optional[dt.date]:
+    """A game date in a title or file name (pbp.date_in_text); else a month and day whose year was
+    cut off (the downloader shortens names to 70 characters: "..._2016_nba_finals_june_19_")
+    with the one year named elsewhere in it."""
     from .pbp import date_in_text
-    return date_in_text(text)
+    d = date_in_text(text)
+    if d is not None:
+        return d
+    t = str(text).lower()
+    years = set(re.findall(r"(?<!\d)(20\d{2})(?!\d)", t))
+    m = re.search(r"(?<![a-z])(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*[-_. ]+([0-3]?\d)(?!\d)", t)
+    if m and len(years) == 1:
+        try:
+            return dt.date(int(years.pop()), _MONTHS.index(m[1]) + 1, int(m[2]))
+        except ValueError:
+            return None
+    return None
 
 
 def youtube_titles(folder: Path, files: list[Path], playlist: str = PLAYLIST, timeout: float = 120) -> dict:
@@ -149,6 +166,25 @@ def youtube_titles(folder: Path, files: list[Path], playlist: str = PLAYLIST, ti
                 d = None
         out[p.name] = {"title": title, "youtube_id": e["id"], "date": d.isoformat() if d else None}
     return out
+
+
+def scoreboard_reachable(timeout: float = 20) -> bool:
+    """Whether a game-id source answers from this machine (NBA Stats does not answer some cloud
+    machines; NBA.com's games page is the second source), so a blocked lookup costs one wait, not
+    one per game."""
+    from . import pbp
+    try:
+        if pbp.games_on(dt.date(2016, 6, 19), timeout):
+            return True
+    except Exception as e:  # noqa: BLE001
+        log.info("game-id sources: %s", e)
+    log.warning("Neither stats.nba.com nor www.nba.com answered: game ids can't be looked up automatically")
+    return False
+
+
+def nba_games_page(date: str) -> str:
+    """NBA.com's page of the games on a date: each game links to its address with the game id."""
+    return f"https://www.nba.com/games?date={date}"
 
 
 def safe_name(s: str) -> str:
@@ -215,6 +251,7 @@ def prepare(videos: list[Path], out_root: str | Path, n_videos: int = 3, seed: O
     yt = youtube_titles(folder, videos) if need_yt else {}
 
     games = []
+    reachable = None     # is the NBA scoreboard answering from this machine? (asked once, when needed)
     for v in videos:
         o = old.get(v.name, {})
         src = manifest.get(v.name) or yt.get(v.name) or {}
@@ -227,19 +264,29 @@ def prepare(videos: list[Path], out_root: str | Path, n_videos: int = 3, seed: O
         g = Game(file=v.name, title=title, date=date, teams=teams, path=v)
         if not _blank(o.get("game_id")):
             g.game_id = parse_game_id(o["game_id"]) or None
-            g.game_id_source = o.get("game_id_source") if not _blank(o.get("game_id_source")) else "games.csv"
+            looked_up = str(o.get("game_id_source", "")).startswith("NBA scoreboard")
+            g.game_id_source = o["game_id_source"] if looked_up else "games.csv"
             if not g.game_id:
                 g.game_id_source = f"games.csv value {o['game_id']!r} is not an NBA.com game id or address"
         elif lookup_ids and g.date and len(g.teams.split()) >= 2:
-            try:
-                g.game_id = find_game_id(dt.date.fromisoformat(g.date), g.teams.split()[:2], timeout)
-            except Exception as e:  # noqa: BLE001
-                log.info("game id lookup failed: %s", e)
+            if reachable is None:
+                reachable = scoreboard_reachable(timeout)
+            if reachable:
+                try:
+                    g.game_id = find_game_id(dt.date.fromisoformat(g.date), g.teams.split()[:2], timeout)
+                except Exception as e:  # noqa: BLE001
+                    log.info("game id lookup failed: %s", e)
             g.game_id_source = (f"NBA scoreboard {g.date} {'/'.join(g.teams.split()[:2])}" if g.game_id else
-                                f"not found on the NBA scoreboard for {g.date} (stats.nba.com may not answer from "
-                                f"this machine); paste the game's nba.com address into games.csv")
+                                (f"no {'/'.join(g.teams.split()[:2])} game on the NBA scoreboard for {g.date}"
+                                 if reachable else "stats.nba.com and www.nba.com did not answer from this machine")
+                                + f"; paste the game's nba.com address (from {nba_games_page(g.date)}) "
+                                  "into games.csv")
+        elif not g.date:
+            g.game_id_source = "no date in the title or file name: add it (YYYY-MM-DD) or the game id in games.csv"
+        elif len(g.teams.split()) < 2:
+            g.game_id_source = "fewer than two teams in the title: add the game id in games.csv"
         else:
-            g.game_id_source = ("no date in the title or file name" if not g.date else "fewer than two teams in the title")
+            g.game_id_source = "not looked up"
         g.label = o.get("label") if not _blank(o.get("label")) else _label(g)
         for k in ("status", "excel", "video", "error"):
             if not _blank(o.get(k)):

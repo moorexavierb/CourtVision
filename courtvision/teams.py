@@ -135,6 +135,8 @@ def sample_frames(tracks: pd.DataFrame, per_track: int = 12, every: int = 60, ma
 def to_lab(bgr: np.ndarray) -> np.ndarray:
     """(N, 3) colour features: CIELAB (L 0-100, a, b) with L scaled by L_WEIGHT."""
     px = np.asarray(bgr, np.uint8).reshape(-1, 1, 3).astype(np.float32) / 255.0
+    if not len(px):   # e.g. no floor showing around the players in a frame
+        return np.zeros((0, 3), np.float32)
     lab = cv2.cvtColor(px, cv2.COLOR_BGR2Lab).reshape(-1, 3)
     lab[:, 0] *= L_WEIGHT
     return lab

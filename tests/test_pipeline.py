@@ -169,3 +169,25 @@ def test_game_state_in_the_dataset(tmp_path, broadcast_cam):
     assert (out / "pbp_aligned.csv").exists() and "timeout" in set(pd.read_csv(out / "events.csv").event)
     wide = pd.read_csv(out / "tracking_wide.csv")
     assert wide.game_clock_s.iloc[0] == 59.0 and wide.home_timeouts_left.iloc[-1] == 1
+
+    # The game's workbook (one per game in the batch run), read back.
+    import openpyxl
+    from courtvision.excel import write_workbook
+    info = {"label": "2018-06-08 GSW vs CLE", "title": "Warriors vs Cavaliers Game 4", "file": "04_game.mp4",
+            "date": "2018-06-08", "game_id": "0041700407", "game_id_source": "NBA scoreboard"}
+    xlsx = write_workbook(out, tmp_path / "2018-06-08 GSW vs CLE.xlsx", info)
+    wb = openpyxl.load_workbook(xlsx, read_only=True)
+    assert wb.sheetnames == ["Game", "Tracking 10 Hz", "Events", "Players", "Play-by-play"]
+    game = {r[0]: r[1] for r in wb["Game"].iter_rows(values_only=True) if r[0]}
+    assert game["NBA.com game id"] == "0041700407" and game["Away team"] == "CLE" and game["Home team"] == "GSW"
+    assert game["Official play-by-play"].startswith("used") and game["  score agreement with the bug"] == 1
+    rows = list(wb["Tracking 10 Hz"].iter_rows(values_only=True))
+    head = list(rows[0])
+    assert len(rows) == 31 and head[:5] == ["sample", "time_s", "frame", "possession_team", "event"]
+    assert rows[1][head.index("game_clock_s")] == 59 and rows[-1][head.index("home_timeouts_left")] == 1
+    assert rows[1][head.index("a1_id")] is not None and isinstance(rows[1][head.index("a1_has_ball")], bool)
+    assert {"a5_speed_mps", "b5_accel_mps2", "ball_x_m", "period", "away_score"} <= set(head)
+    players = list(wb["Players"].iter_rows(values_only=True))
+    assert len(players) == 11 and players[0][:3] == ("player_id", "team", "first_seen_s")
+    assert sum(1 for _ in wb["Events"].iter_rows()) == len(pd.read_csv(out / "events.csv")) + 1
+    assert not list(tmp_path.glob("*.tmp.xlsx"))
