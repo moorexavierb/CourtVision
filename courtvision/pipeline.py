@@ -12,6 +12,8 @@
           ─► 10 Hz table, speed and acceleration           output.py, kinematics.py
           ─► score bug: score, period, game clock, shot clock, timeouts   scorebug.py (OCR, cached), gamestate.py
           ─► official play-by-play placed by the game clock pbp.py (NBA.com)
+          ─► joined to the tracking: each action at its moment, matched to detected events,
+             lineups on the court, names for tracked players, official possession  pbp_join.py, lineups.py
 
 ``run`` does the model passes (each cached per video, so re-runs only redo what changed) and
 ``analyze`` does the rest, which needs no GPU and is what the tests exercise. Every intermediate
@@ -31,7 +33,7 @@ import pandas as pd
 
 from . import ball as ball_mod
 from . import camera, diagnostics, events as events_mod, gamestate, output, pbp as pbp_mod, positions as positions_mod
-from . import teams, track
+from . import lineups as lineups_mod, pbp_join, teams, track
 from .kinematics import seam_frames
 from .config import Config
 from .court import get_court
@@ -143,7 +145,9 @@ def read_score_bug(video: Path, cfg: Config, fps: float, n: int, stride: int = 1
 
 
 def load_pbp(video: Path, cfg: Config, bug: Optional[dict]) -> Optional[tuple]:
-    """(game id, play-by-play table or None, where it came from / why not), or None when off."""
+    """(game id, play-by-play table or None, where it came from / why not, lineup inputs), or None
+    when off. Lineup inputs (lineup_inputs): the box score's players and starters, and the box score
+    over the first seconds of each period whose starters the play-by-play does not show."""
     gs = cfg.game_state
     if not (gs.enabled and gs.pbp) and not gs.pbp_file:
         return None
@@ -161,12 +165,43 @@ def load_pbp(video: Path, cfg: Config, bug: Optional[dict]) -> Optional[tuple]:
     if not game_id:
         log.info("play-by-play: %s", how)
         return None, None, how
-    df, source = pbp_mod.fetch(game_id, cfg.output.cache_dir, pbp_file=gs.pbp_file)
+    roster, box_src = None, "off (game_state.boxscore)"
+    if gs.boxscore and game_id != "0000000000":
+        roster, box_src = pbp_mod.fetch_boxscore(game_id, cfg.output.cache_dir)
+        if roster is None:
+            log.info("box score for game %s not available: %s", game_id, box_src)
+    df, source = pbp_mod.fetch(game_id, cfg.output.cache_dir, pbp_file=gs.pbp_file, roster=roster)
     if df is None:
         log.warning("play-by-play for game %s not available: %s", game_id, source)
         return game_id, None, f"not available ({source})"
+    df.attrs["game_id"] = df.attrs.get("game_id") or game_id
     log.info("play-by-play: game %s (%s) from %s, %d actions", game_id, how, source, len(df))
-    return game_id, df, source
+    extra = lineup_inputs(df, roster, box_src, cfg.output.cache_dir, gs.boxscore and roster is not None)
+    return game_id, df, source, extra
+
+
+def lineup_inputs(df: pd.DataFrame, roster: Optional[pd.DataFrame], box_src: str, cache_dir=None,
+                  ask_box: bool = True) -> dict:
+    """What lineups.starters needs besides the play-by-play: the box score's starters (period 1),
+    and, for each period whose five starters the play-by-play does not show, the box score over its
+    first seconds (pbp.starters_from_box). Fetched here, where the network is; analyze stays offline."""
+    extra = {"boxscore": box_src, "starters_override": {}, "starters_notes": {}, "game_starters": None,
+             "roster": roster}
+    if roster is not None and len(roster) and roster.starter.any():
+        extra["game_starters"] = {t: g.person_id.astype(int).tolist() for t, g in roster[roster.starter].groupby("team")}
+    _, sources = lineups_mod.starters(df, None, extra["game_starters"])
+    for period, by_team in sources.items():
+        if all(v in ("play-by-play", "box score starters") for v in by_team.values()):
+            continue
+        if not ask_box:
+            extra["starters_notes"][period] = "box score not available"
+            continue
+        got, why = pbp_mod.starters_from_box(df, period, cache_dir)
+        if got:
+            extra["starters_override"][period] = got
+        else:
+            extra["starters_notes"][period] = why
+    return extra
 
 
 def build_game_state(bug: Optional[dict], pbp_info: Optional[tuple], n_samples: int, fps: float,
@@ -184,7 +219,7 @@ def build_game_state(bug: Optional[dict], pbp_info: Optional[tuple], n_samples: 
         summary["layout"] = layout.to_dict()
     teams_ = dict(summary.get("teams_on_bug", {}))
     game = gamestate.GameState(table, teams_, None, summary, layout, None)
-    game_id, df, source = pbp_info if pbp_info is not None else (None, None, "")
+    game_id, df, source = tuple(pbp_info)[:3] if pbp_info is not None else (None, None, "")
     if df is not None:
         table, aligned, timeouts, ps = pbp_mod.merge(table, df, game_id, hz, fps)
         ps["source"] = source
@@ -230,18 +265,25 @@ def analyze(dets: pd.DataFrame, keypoints: np.ndarray, motion: list, cuts: list[
                                   accel_window_s=cfg.tracking.accel_window_s, possession=possession)
 
     n_samples = len(np.arange(0, (n - 1) / fps + 1e-9, 1.0 / cfg.output.hz)) if n else 0
+    hz = cfg.output.hz
     game = build_game_state(bug, pbp_info, n_samples, fps, cfg)
+    joined = None
     if game is not None:
-        hz = cfg.output.hz
         ev = gamestate.add_events(gamestate.annotate_events(ev, game.table, fps, hz),
                                   gamestate.annotate_events(game.timeouts, game.table, fps, hz))
         table = gamestate.attach(table, game.table)
-    wide = output.wide_table(table, n_samples, cfg.output.hz, fps, events=ev, possession=possession)
+        held = output.possession_per_sample(possession, n_samples, hz, fps)
+        if held is not None:
+            game.summary["jersey_teams"] = gamestate.jersey_sides(game.table, held, hz)
+        joined = join_pbp(game, ev, held, pbp_info, fps, cfg)
+        if joined is not None:
+            ev = joined.events
+            table = pbp_join.attach_names(table, joined.names)
+    wide = output.wide_table(table, n_samples, hz, fps, events=ev, possession=possession)
     if game is not None:
         wide = gamestate.attach_wide(wide, game.table)
-        if "possession_team" in wide:
-            game.summary["jersey_teams"] = gamestate.jersey_sides(game.table, wide.possession_team.to_numpy(),
-                                                                  cfg.output.hz)
+        if joined is not None:
+            wide = pbp_join.attach_wide(wide, joined.per_sample)
     frames = diagnostics.frame_table(n, calib, dets, pos, ball)
     summary = diagnostics.summarize(frames, tracks, remap, cuts, fps, output.coverage(table, n_samples))
     summary["events"] = events_mod.summarize(ev)
@@ -252,6 +294,27 @@ def analyze(dets: pd.DataFrame, keypoints: np.ndarray, motion: list, cuts: list[
         summary["game_state"] = game.summary
     return Result(fps, size, dets, tracks, H, calib, cuts, team_of, remap, pos, ball, table, colors, summary, frames,
                   ev, possession, wide, team_info, game)
+
+
+def join_pbp(game: gamestate.GameState, events: pd.DataFrame, held: Optional[np.ndarray], pbp_info: Optional[tuple],
+             fps: float, cfg: Config) -> Optional[pbp_join.Join]:
+    """The play-by-play joined to the tracking (pbp_join.join), kept on the game state; None when
+    there is no play-by-play, it is not this game's, or game_state.join is off."""
+    gs = cfg.game_state
+    ps = game.summary.get("pbp") or {}
+    if not gs.join or game.pbp is None or not len(game.pbp) or "warning" in ps or not ps.get("source"):
+        return None
+    extra = pbp_info[3] if pbp_info is not None and len(pbp_info) > 3 else {}
+    j = pbp_join.join(game.pbp, game.table, events, cfg.output.hz, fps, held, game.summary.get("jersey_teams"),
+                      extra.get("starters_override"), extra.get("game_starters"), gs.bug_lag_s, gs.match_window_s)
+    game.pbp, game.lineups, game.names, game.per_sample = j.pbp, j.stints, j.names, j.per_sample
+    j.summary["boxscore"] = extra.get("boxscore")
+    if extra.get("starters_notes"):
+        j.summary["lineups"]["box_score_notes"] = {str(k): v for k, v in extra["starters_notes"].items()}
+    game.summary["pbp_join"] = j.summary
+    if j.jersey_sides:
+        game.summary["jersey_teams"] = {t: {k: d[k] for k in ("side", "votes", "of")} for t, d in j.jersey_sides.items()}
+    return j
 
 
 def assign_teams(tracks: pd.DataFrame, H: list, court, cfg: Config, team_frames=None
@@ -322,12 +385,17 @@ def render(result: Result, video: Path, path: Path, cfg: Config) -> None:
 
 
 def write_game(game: gamestate.GameState, video: Path, out_dir: Path, stride: int = 1) -> None:
-    """game_state.csv (one row per sample), game.json (teams, game id, how well the bug was read),
-    pbp_aligned.csv (the official play-by-play with video times), scorebug_layout.png."""
+    """game_state.csv (one row per sample), game.json (teams, game id, how well the bug was read,
+    the play-by-play checks), pbp_aligned.csv (the official play-by-play with video times, matched
+    tracked events and lineups), lineups.csv (stints), player_names.csv (tracked ids named by the
+    play-by-play), scorebug_layout.png."""
     game.table.to_csv(out_dir / "game_state.csv", index=False)
     (out_dir / "game.json").write_text(json.dumps({"teams": game.teams, **game.summary}, indent=2, default=str))
     if game.pbp is not None:
         game.pbp.to_csv(out_dir / "pbp_aligned.csv", index=False)
+    for name, df in (("lineups.csv", game.lineups), ("player_names.csv", game.names)):
+        if df is not None:
+            df.to_csv(out_dir / name, index=False)
     if game.layout is not None and video.exists():
         import cv2
         from .scorebug import draw_layout

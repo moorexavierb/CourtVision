@@ -44,7 +44,7 @@ log = logging.getLogger(__name__)
 VIDEO_EXT = (".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi")
 PLAYLIST = "https://www.youtube.com/playlist?list=PLlVlyGVtvuVniS7jx4DyESaKRUANIzyhE"   # NBA Classic Games
 COLUMNS = ["file", "title", "date", "teams", "game_id", "game_id_source", "label", "marked_up_video",
-           "status", "minutes", "excel", "video", "error"]
+           "status", "minutes", "excel", "video", "official", "error"]
 
 
 # --------------------------------------------------------------------------- which videos
@@ -207,6 +207,7 @@ class Game:
     minutes: Optional[float] = None
     excel: str = ""
     video: str = ""
+    official: str = ""              # how the tracking compares with the official play-by-play (official_check)
     error: str = ""
     path: Optional[Path] = field(default=None, repr=False)
 
@@ -288,7 +289,7 @@ def prepare(videos: list[Path], out_root: str | Path, n_videos: int = 3, seed: O
         else:
             g.game_id_source = "not looked up"
         g.label = o.get("label") if not _blank(o.get("label")) else _label(g)
-        for k in ("status", "excel", "video", "error"):
+        for k in ("status", "excel", "video", "official", "error"):
             if not _blank(o.get(k)):
                 setattr(g, k, o[k])
         if not _blank(o.get("minutes")):
@@ -320,7 +321,30 @@ def save_table(games: list[Game], out_root: str | Path) -> Path:
 def show(games: list[Game]) -> pd.DataFrame:
     """The games table for display in a notebook."""
     return pd.DataFrame([g.info() for g in games], columns=COLUMNS)[
-        ["label", "title", "date", "teams", "game_id", "game_id_source", "marked_up_video", "status", "minutes"]]
+        ["label", "title", "date", "teams", "game_id", "game_id_source", "marked_up_video", "status", "minutes",
+         "official"]]
+
+
+def official_check(diagnostics: dict) -> str:
+    """One line for games.csv: the play-by-play's use and how the tracking compares with it."""
+    gs = (diagnostics or {}).get("game_state") or {}
+    p, j = gs.get("pbp") or {}, gs.get("pbp_join") or {}
+    if p.get("warning"):
+        return "play-by-play not used: the score bug does not match it (wrong game id?)"
+    if not p.get("source"):
+        return f"no play-by-play ({p.get('note') or 'no game id'})" if p else "no play-by-play"
+    if not j:
+        return f"play-by-play used ({p['source']})"
+    parts = [f"baskets found {j.get('official_baskets_found', 0)}/{j.get('official_baskets_in_video', 0)}"]
+    if j.get("tracked_makes") is not None:
+        parts.append(f"tracked makes official {j.get('tracked_makes_official', 0)}/{j['tracked_makes']}")
+    if j.get("possession_agreement") is not None:
+        parts.append(f"possession agrees {j['possession_agreement']:.0%}")
+    lu = j.get("lineups") or {}
+    if lu:
+        parts.append(f"lineups {lu.get('actions_with_both_fives', 0):.0%}")
+    parts.append(f"{j.get('named_players', 0)} ids named")
+    return "; ".join(parts)
 
 
 # --------------------------------------------------------------------------- running
@@ -349,6 +373,7 @@ def run_one(g: Game, cfg, out_root: Path, render: bool):
     data = out_root / "data" / g.label
     t0 = time.time()
     result = pipeline.run(g.path, c, data)
+    g.official = official_check(result.diagnostics)
     write_workbook(data, out_root / f"{g.label}.xlsx", g.info(), c.output.hz)
     g.excel = f"{g.label}.xlsx"
     g.status = "data done"

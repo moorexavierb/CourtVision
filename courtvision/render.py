@@ -18,6 +18,7 @@ from .kinematics import MAX_SPEED_MPS
 from .video import VideoWriter, iter_frames
 
 FLASH_S = 2.0              # how long an event stays on screen
+TICKER_S = 4.0             # how long an official play-by-play line stays on screen
 FONT = cv2.FONT_HERSHEY_SIMPLEX
 
 
@@ -41,6 +42,32 @@ def kin_text(speed, accel) -> str:
         return ""
     a = "" if accel is None or np.isnan(accel) else f" {accel:+.1f}m/s2"
     return f"{speed:.1f}m/s{a}"
+
+
+def official_lines(game, fps: float, hz: float) -> list[tuple[int, int, str]]:
+    """(first frame, last frame, text) of each official play-by-play action placed in the video
+    (pbp_join.py): "Q1 11:51 GSW  Curry 25' 3PT Jump Shot (3 PTS) (Green 1 AST)"."""
+    pbp = getattr(game, "pbp", None)
+    if pbp is None or "sample" not in pbp:
+        return []
+    out = []
+    for r in pbp.itertuples():
+        if pd.isna(r.sample) or r.action in ("period", "game") or not str(r.description or "").strip():
+            continue
+        f0 = int(round(float(r.sample) / hz * fps))
+        q = f"Q{int(r.period)}" if r.period <= 4 else f"OT{int(r.period) - 4}"
+        clock = getattr(r, "game_clock", None) or ""
+        team = r.team if isinstance(r.team, str) else ""
+        out.append((f0, f0 + int(TICKER_S * fps), f"{q} {clock} {team}  {r.description}"))
+    return sorted(out)
+
+
+def player_names(game) -> dict[int, str]:
+    """{tracked player id: last name} for ids the play-by-play named (pbp_join.name_players)."""
+    names = getattr(game, "names", None)
+    if names is None or not len(names):
+        return {}
+    return {int(p): str(n).split(". ", 1)[-1] for p, n in zip(names.player_id, names.player_name) if isinstance(n, str)}
 
 
 def game_text(r, teams: dict) -> str:
@@ -146,6 +173,7 @@ def render_video(video, out_path, tracks: pd.DataFrame, remap: dict, team_of: di
                 text = f"MISSED SHOT  {tname(e.team)}"
             flashes.append((int(e.frame), int(e.frame + FLASH_S * fps), text, tcol(e.team)))
     flashes.sort(key=lambda x: x[0])
+    ticker, names = official_lines(game, fps, hz), player_names(game)
     writer = None
     n_total = int(ball.frame.max()) + 1 if len(ball) else None
     try:
@@ -162,7 +190,7 @@ def render_video(video, out_path, tracks: pd.DataFrame, remap: dict, team_of: di
                 team = team_of.get(pid, team_of.get(tid, -1))
                 c = (0, 220, 255) if t_ref[k] else (colors[team] if team in (0, 1) else (128, 128, 128))
                 cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), c, 2)
-                tag = "REF" if t_ref[k] else str(pid)
+                tag = "REF" if t_ref[k] else (f"{pid} {names[pid]}" if pid in names else str(pid))
                 cv2.putText(frame, tag, (int(x1), int(y1) - 4), FONT, 0.5, c, 2)
                 if not t_ref[k] and (s, int(pid)) in kin:
                     sp, ac = kin[(s, int(pid))]
@@ -196,6 +224,11 @@ def render_video(video, out_path, tracks: pd.DataFrame, remap: dict, team_of: di
                 if f <= f1:
                     label(frame, text, (frame.shape[1] // 2 - 200, y), col, 0.9, 2, accent=col)
                     y += 36
+            y = frame.shape[0] - 20
+            shown = [text for f0, f1, text in ticker if f0 <= f <= f1][-3:]
+            for text in reversed(shown):
+                label(frame, text, (10, y), (255, 255, 255), 0.55, 1, accent=(80, 80, 80))
+                y -= 26
             cv2.putText(frame, top, (10, 25), FONT, 0.7, (255, 255, 255), 2)
             text = game_lines.get(s)
             if text:

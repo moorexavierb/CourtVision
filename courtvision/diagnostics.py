@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from .gamestate import summary_line
+from .pbp_join import summary_line as join_line
 
 
 def frame_table(n: int, calib: list[dict], dets: pd.DataFrame, positions: pd.DataFrame, ball: pd.DataFrame) -> pd.DataFrame:
@@ -73,4 +74,5 @@ def report(s: dict) -> str:
           f"{e.get('makes', 0)} made ({e.get('makes_confirmed', 0)} confirmed by the other team's inbound, "
           f"{e.get('replay_suspects', 0)} likely replays); team switches split: {p.get('team_switch_splits', 0)}"]
          if (e := s.get("events")) is not None else [])
-     + ([summary_line(g)] if (g := s.get("game_state")) is not None else []))
+     + ([summary_line(g)] if (g := s.get("game_state")) is not None else [])
+     + ([join_line(j)] if (j := (s.get("game_state") or {}).get("pbp_join")) else []))

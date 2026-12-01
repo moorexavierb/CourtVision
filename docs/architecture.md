@@ -12,7 +12,7 @@ run(video)
   detect.detect_keypoints    (frames, 18, 3) court landmarks                                         cached in pieces
   camera.estimate_motion     frame-to-frame camera motion, candidate cuts                            cached in pieces
   scorebug.read_video        score bug layout, its fields' text at every 10 Hz sample (OCR)         cached
-  pipeline.load_pbp          the game's official play-by-play from NBA.com, when the game is known   cached
+  pipeline.load_pbp          the game's official play-by-play and box score from NBA.com, when known cached
 analyze(...)
   camera.track_homographies  image -> court mapping for every frame
   camera.confirm_cuts        keep cuts where the mapping really jumps
@@ -22,6 +22,8 @@ analyze(...)
   ball.ball_table            ball image track, holder, court position per frame
   output.tracking_table      the 10 Hz table
   pipeline.build_game_state  period, clocks, score, timeouts per sample (gamestate.py, pbp.merge)
+  pipeline.join_pbp          each official action's moment in the video, matched to the tracked
+                             events; names, lineups, official possession per sample (pbp_join.py)
   diagnostics                one number per stage, plus a per-frame table
 ```
 
@@ -242,6 +244,56 @@ most four in the fourth period and two after its 3:00 mark, two per overtime; of
 and a coach's challenge that overturns the call are not charged. Earlier seasons had other rules
 (20-second timeouts, more per half), so for them only timeouts used are counted and timeouts left
 come from the bug.
+
+The two formats differ, and `pbp.normalize` makes one table of them: the live feed has a row each
+for a player subbed out and in, and ids for the assist, steal, block and the player fouled; NBA
+Stats `playbyplayv3` writes a substitution as one row `SUB: X FOR Y` (its `personId` is the
+player going out), a steal or block as an untyped row sharing the turnover's or shot's
+`actionNumber`, the assist only in the description (`(Green 2 AST)`), and leaves the score blank
+on rows that did not score. Names in descriptions are matched to players within the team (two
+Thompsons, one a team), with the box score's roster when there is one; a name nobody matches gets
+a negative id so the lineups can still follow it. The box score (`pbp.fetch_boxscore`: the live
+feed, then `boxscoretraditionalv3`, then `v2`; cached as `box_<id>.json`) gives the roster and
+the game's starters.
+
+## Play-by-play joined to the tracking (`pbp_join.py`, `lineups.py`)
+
+`pbp_join.join` runs after the game state, when the play-by-play was used. The module docstring
+has the rules; in short:
+
+* **Placement.** `pbp.merge` only gives the samples where the clock showed an action's time. Each
+  action then gets one sample: a basket or made free throw where the bug's score reached its
+  score (`bug_lag_s` earlier); an action the tracker matched at the tracked event (accepted only
+  inside the action's clock window ±0.5 s); a whistle where the clock stopped; the rebound of a
+  missed last free throw where it started again; other live-ball actions in the middle of their
+  clock second; the rest spread in order through the stoppage. A steal shares its turnover's
+  sample, a block its shot's. The longest run of placements in play-by-play order is kept
+  (longest non-decreasing subsequence); the others are spread again between their neighbours.
+  Baskets the bug's score shows happened before or after the clip are `not in the video`.
+* **Matching** (`match`): greedy one to one by cost `|dt| + 2 s (other team) + 1 s (other
+  result)`, within `match_window_s` (+1 s for turnovers). Made shots are matched first to decide
+  which jersey team is which NBA team (`decide_sides`, with the bug's basket votes), then
+  everything, then the actions are placed again with the matches as anchors.
+* **Names** (`name_players`): matched shots, rebounds and steals vote the official player onto the
+  tracked id when the jersey team agrees; 60% of an id's votes names it.
+* **Lineups** (`lineups.py`): a period's starters are everyone who acts, or is subbed out before
+  being subbed in, during the period (technical fouls and ejections ignored: a bench player can
+  draw one); a team with fewer than five found asks the box score for the period's first seconds
+  (`RangeType=2`, tenths of a second from the opening tip), else uses the game starters, else
+  carries the previous period's five as a guess. Subs walk the five forward; a run of subs at
+  one clock time all take effect together. `lineup_ok` is true where both fives have five known
+  players.
+* **Official possession** (`official_possession`): team control changes on a made field goal, a
+  made last free throw (not after a technical, flagrant or clear-path foul, where the shooting
+  team keeps the ball), a defensive rebound, a turnover or a steal; at a period's start and after
+  a jump ball, it is the team whose next shot, turnover or free throw shows it had the ball. The
+  live feed's own `possession` field wins where it is given.
+* **Per sample** (`per_sample`): the last action at or before each sample, by placed sample and by
+  game clock, gives `pbp_possession`, `pbp_event` and both fives in `tracking_wide.csv`.
+* **Checks** (`checks`, `summary_line`): official baskets in the video the tracker found, tracked
+  makes that are official, made/missed and two/three agreement, median shot distance error,
+  free throws matched, team agreement, the median timing offset and possession agreement, written
+  to `diagnostics.json` and the workbook's Game sheet.
 
 ## Diagnostics (`diagnostics.py`)
 

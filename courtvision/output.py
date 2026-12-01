@@ -92,6 +92,14 @@ def tracking_table(positions: pd.DataFrame, ball: pd.DataFrame, n_frames: int, f
     return df.sort_values(["sample", "object", "id"], ascending=[True, False, True]).reset_index(drop=True)
 
 
+def possession_per_sample(possession: Optional[np.ndarray], n_samples: int, hz: float, fps: float) -> Optional[np.ndarray]:
+    """The team in possession at each 10 Hz sample (its nearest video frame), as in wide_table."""
+    if possession is None or not len(possession):
+        return None
+    frames = np.rint(np.arange(n_samples) / hz * fps).astype(int)
+    return np.asarray(possession)[np.clip(frames, 0, len(possession) - 1)]
+
+
 def wide_table(table: pd.DataFrame, n_samples: Optional[int] = None, hz: float = 10.0, fps: float = 30.0,
                events: Optional[pd.DataFrame] = None, possession: Optional[np.ndarray] = None,
                per_team: int = 5) -> pd.DataFrame:
