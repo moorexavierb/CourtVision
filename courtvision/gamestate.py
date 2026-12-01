@@ -515,6 +515,9 @@ class GameState:
     summary: dict = field(default_factory=dict)
     layout: object = None                     # scorebug.Layout, when the bug was found
     timeouts: Optional[pd.DataFrame] = None   # timeouts as events-table rows (from the play-by-play)
+    lineups: Optional[pd.DataFrame] = None    # stints: each team's five on the court (lineups.py, pbp_join.py)
+    names: Optional[pd.DataFrame] = None      # tracked player id -> official player (pbp_join.name_players)
+    per_sample: Optional[pd.DataFrame] = None  # official possession, lineups and actions per sample (pbp_join)
 
 
 def empty_state(n_samples: int, hz: float, fps: float) -> pd.DataFrame:

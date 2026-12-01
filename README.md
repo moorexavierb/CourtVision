@@ -10,7 +10,9 @@ broadcast video ─► detect players, referees, ball, hoop (every frame)
                 ─► player court positions (relinked, Kalman/RTS-smoothed, 5 a team) ─► ball court position
                 ─► possession changes, shots and makes ─► resample to 10 Hz, speed and acceleration
 score bug (OCR) ─► period, game clock, shot clock, score, timeouts ─► checked against NBA.com play-by-play
-                ─► tracking.parquet, tracking_wide.csv, events.csv
+NBA.com play-by-play + box score ─► every official action at its moment in the video, matched to the
+                tracked events ─► names for tracked ids, official possession, both fives on the court
+                ─► tracking.parquet, tracking_wide.csv, events.csv, pbp_aligned.csv, lineups.csv
 ```
 
 | Column | |
@@ -29,6 +31,7 @@ score bug (OCR) ─► period, game clock, shot clock, score, timeouts ─► ch
 | `shot_clock_s` | shot clock in seconds (empty when it is switched off) |
 | `away_score`, `home_score` | the score |
 | `away_timeouts_left`, `home_timeouts_left` | timeouts left (from the bug's marks, or counted from the play-by-play) |
+| `player_name` | the official name of a tracked player, when the play-by-play named the id (below) |
 
 Speed and acceleration come from a Savitzky-Golay fit of each 10 Hz path, split at gaps, camera
 cuts and relink seams so none of them shows up as a spike. Samples where an object was not seen
@@ -63,19 +66,59 @@ Validated so far on synthetic broadcasts (three bug designs, JPEG down to qualit
 size): every field right in every sample. Check `scorebug_layout.png` on a real game; if a field
 is missed, give the boxes by hand in `game_state.fields`.
 
+### Play-by-play joined to the tracking
+
+With the play-by-play in hand (`game_state.join`, on by default), every official action (shots
+made and missed with the shooter, assist and blocker; free throws; rebounds; turnovers with the
+stealer; fouls with who drew them; violations; jump balls; substitutions; timeouts) gets **its own
+moment in the video** (`sample`, `time_s`, `frame`, and `placed_by` saying how):
+
+* a basket or made free throw where the bug's score changed (`game_state.bug_lag_s` earlier);
+* an action the tracker also saw (a shot, a rebound, a steal) at the tracked event's frame;
+* a whistle (foul, violation, turnover, timeout) where the game clock stopped, a rebound of a
+  missed last free throw where it started again, other live-ball actions in the middle of the
+  second the clock showed;
+* substitutions and the like spread in order through the stoppage. Placements must follow the
+  play-by-play's order; actions outside the clip are marked `not in the video`.
+
+Then the official actions and the tracked events are **matched** one to one, closest first within
+`game_state.match_window_s` (a wrong team or a wrong made/missed costs extra), which gives:
+
+* **which jersey team is which NBA team**, from matched made shots and the bug's baskets;
+* **names for tracked ids** (`player_names.csv`, `player_name` in the tables): each matched
+  shot, rebound or steal votes its official player onto the tracked id; a name needs 60% of the
+  id's votes. Ids restart at camera cuts, so one player is named on several ids;
+* **checks of the tracking** (`diagnostics.json` `game_state.pbp_join`, the workbook's Game sheet,
+  `games.csv` `official`): how many official baskets in the video the tracker found, how many
+  tracked makes are official, made/missed and two/three agreement, shot distance error, and how
+  often the tracked possession agrees with the official one.
+
+**Lineups** (`lineups.py`): the five of each team at every action and every sample, from the
+substitutions. Each period's starters come from the play-by-play (anyone who acts or is subbed out
+before being subbed in started it, the [pbpstats](https://github.com/dblackrun/pbpstats) method),
+else from the NBA Stats box score over the period's first seconds, else from the game's starters;
+`lineups.csv` lists every stint with its game clock on and off. **Official possession** follows
+the rules for team control: a made basket or last free throw, a defensive rebound, a turnover or
+steal give the ball to the other team.
+
+Validated so far on a scripted quarter in both play-by-play formats; run it on a real game and
+check the Game sheet's numbers.
+
 Also written per run:
 
 * `tracking_wide.csv`: the same data with **one row per 10 Hz sample**: `possession_team`,
   `event` (what happened since the previous sample, e.g. `made_shot 3pt; possession_change made_shot`),
-  the game state, then ten player slots, `a1`..`a5` (Team A) and `b1`..`b5` (Team B), each with
+  the game state, the official `pbp_possession`, `pbp_event` (the last official action),
+  `away_on_court` and `home_on_court` (names, `; ` between them), then ten player slots, `a1`..`a5` (Team A) and `b1`..`b5` (Team B), each with
   `_id, _x_m, _y_m, _speed_mps, _accel_mps2, _has_ball`, and `ball_*`. A player keeps his slot
   while he is seen and a new id takes the lowest free one, so the width is fixed however many ids
   a game has (the tracker restarts ids at every camera cut: thousands over a full game).
 * `events.csv` / `.parquet`: possession changes (cause: `made_shot`, `defensive_rebound`,
   `steal_or_turnover`), offensive rebounds, and every shot that reaches the rim with `made`,
   `points` (2 or 3 from the release spot), `shot_distance_m`, shooter, `confirmed` (the other
-  team inbounded afterwards) and `replay_suspect`. See `courtvision/events.py` for the rules and
-  how reliable each is.
+  team inbounded afterwards) and `replay_suspect`; with the play-by-play, also the official action
+  each matched (`pbp_action`, `pbp_player`, `pbp_description`, `pbp_dt_s`, `team_agrees`) and
+  the `player_name`. See `courtvision/events.py` for the rules and how reliable each is.
 * per-frame tables, `diagnostics.json` (which stage is weak on this clip) and an annotated video:
   ids, team colours, speed and acceleration under each player (red above 10 m/s), the ball's
   speed, a possession banner, flashes for possession changes and shots, and a minimap with
@@ -84,9 +127,12 @@ Also written per run:
   the referees, to check the jersey-colour split by eye; unsure tracks have a red frame.
 * `game_state.csv` (the game state per sample, with `game_clock` as shown, `bug_visible`, timeouts
   used and `game_state_source`: `bug`, `bug+pbp`, `pbp` or `carried`), `game.json` (teams, game
-  id, how well each field was read), `pbp_aligned.csv` (the play-by-play with the video time of
-  each action) and `scorebug_layout.png` (the fields found, to check by eye). Every event also
-  gets the period, game clock and score.
+  id, how well each field was read), `pbp_aligned.csv` (the play-by-play with each action's
+  sample, time and frame, the players involved, `placed_by`, the tracked event it matched, the
+  possession after it and both fives), `lineups.csv` (stints), `player_names.csv` (tracked ids
+  named, with their votes) and `scorebug_layout.png` (the fields found, to check by eye). Every
+  event also gets the period, game clock and score. The annotated video shows a ticker of the last
+  official actions and names over the tracked players.
 
 Starting point: [abdullahtarek/basketball_analysis](https://github.com/abdullahtarek/basketball_analysis).
 What CourtVision does beyond it:
@@ -158,9 +204,10 @@ a T4 for the model passes, plus about an hour for each marked-up video.
 2. `notebooks/00_end_to_end_colab.ipynb`: runs **every full game** in `input_videos/classic_playoffs/`
    (downloaded by `fetch_classic_playoffs.py`; shorter videos such as test clips are skipped) and
    writes, in `output/classic_playoffs/`, **one Excel workbook per game named after it**
-   (`2016-06-19 CLE vs GSW.xlsx`: game sheet, 10 Hz tracking, events, players, official
-   play-by-play), **a marked-up video for 3 games picked at random**, `games.csv` (dates, teams,
-   NBA.com game ids, progress) and each game's full outputs in `data/<game>/`. Each game's NBA.com
+   (`2016-06-19 CLE vs GSW.xlsx`: game sheet, 10 Hz tracking, events, players with their names,
+   the official play-by-play at its moments in the video, lineups), **a marked-up video for 3
+   games picked at random**, `games.csv` (dates, teams, NBA.com game ids, progress, and how the
+   tracking compares with the official play-by-play) and each game's full outputs in `data/<game>/`. Each game's NBA.com
    id is looked up from its title's date and teams (NBA Stats scoreboard, else NBA.com's games
    page), so the official play-by-play checks the score bug; where neither answers, paste the
    game's nba.com address into `games.csv` and run again. Resumable: after a Colab disconnect, run all again; finished games are skipped and the
@@ -197,7 +244,9 @@ courtvision/
   events.py       possession changes, shots and makes
   scorebug.py     score bug: find its fields, read them by OCR
   gamestate.py    period, clocks, score, timeouts decoded from the reads (Viterbi over the bug's rules)
-  pbp.py          NBA.com play-by-play: find the game, fetch, place in the video, timeouts left
+  pbp.py          NBA.com play-by-play and box score: find the game, fetch, parse, timeouts left
+  pbp_join.py     play-by-play joined to the tracking: each action's moment, matching, names, checks
+  lineups.py      the five on the court for each team, from period starters and substitutions
   teams.py        team by jersey colour (torso colour histograms, floor ignored, vote per track), referees
   positions.py    court positions: project, relink, smooth, speed
   ball.py         ball: image track, holder, court position

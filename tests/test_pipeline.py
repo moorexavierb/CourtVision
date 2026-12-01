@@ -160,6 +160,16 @@ def test_game_state_in_the_dataset(tmp_path, broadcast_cam):
     g = r.diagnostics["game_state"]
     assert g["pbp"]["score_agreement"] == 1.0 and g["teams"] == {"away": "CLE", "home": "GSW"}
     assert "play-by-play of game 0041700407" in report(r.diagnostics)
+    # joined to the tracking (pbp_join.py): each official action in the clip at one sample, the
+    # official possession and actions per sample; this play-by-play names no players, so no lineups
+    j = g["pbp_join"]
+    # the clip ends during the stoppage, before the bug shows the free throws: they are not in it
+    assert j["official_actions_in_video"] == 2 and "official" in report(r.diagnostics)
+    p = r.game.pbp
+    assert p[p["sample"].notna()].action.tolist() == ["timeout", "timeout"] and (p[p.action == "timeout"]["sample"] == 10).all()
+    assert (p[p.action == "free_throw"].placed_by == "not in the video").all()
+    assert {"pbp_possession", "pbp_event", "away_on_court", "home_on_court"} <= set(w.columns)
+    assert w.pbp_event.iloc[10].startswith("GSW: Warriors Timeout") and w.pbp_possession.iloc[25] == "GSW"
 
     video = tmp_path / "play.mp4"
     save_video((np.zeros((size[1], size[0], 3), np.uint8) for _ in range(N)), video, FPS)
@@ -177,10 +187,13 @@ def test_game_state_in_the_dataset(tmp_path, broadcast_cam):
             "date": "2018-06-08", "game_id": "0041700407", "game_id_source": "NBA scoreboard"}
     xlsx = write_workbook(out, tmp_path / "2018-06-08 GSW vs CLE.xlsx", info)
     wb = openpyxl.load_workbook(xlsx, read_only=True)
-    assert wb.sheetnames == ["Game", "Tracking 10 Hz", "Events", "Players", "Play-by-play"]
+    assert wb.sheetnames == ["Game", "Tracking 10 Hz", "Events", "Players", "Play-by-play"]   # no lineups here
     game = {r[0]: r[1] for r in wb["Game"].iter_rows(values_only=True) if r[0]}
     assert game["NBA.com game id"] == "0041700407" and game["Away team"] == "CLE" and game["Home team"] == "GSW"
     assert game["Official play-by-play"].startswith("used") and game["  score agreement with the bug"] == 1
+    assert "Play-by-play joined to the tracking" in game and "clock stop 2" in game["  how each action was placed in the video"]
+    pbp_head = next(wb["Play-by-play"].iter_rows(values_only=True))
+    assert pbp_head[:5] == ("period", "game_clock", "time_s", "sample", "frame") and "placed_by" in pbp_head
     rows = list(wb["Tracking 10 Hz"].iter_rows(values_only=True))
     head = list(rows[0])
     assert len(rows) == 31 and head[:5] == ["sample", "time_s", "frame", "possession_team", "event"]

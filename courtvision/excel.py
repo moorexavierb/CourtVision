@@ -8,9 +8,13 @@ Sheets:
 * **Tracking 10 Hz**: tracking_wide.csv, one row per sample (0.1 s): game state (period, game
   clock, shot clock, score, timeouts), possession and events, the ball, and ten player slots
   (a1..a5 Team A, b1..b5 Team B) with id, x, y, speed, acceleration and has_ball.
-* **Events**: possession changes, rebounds, shots (made, points, shooter), timeouts.
-* **Players**: one row per player id: team, when seen, time tracked, distance, speeds, time on the ball.
-* **Play-by-play**: the official NBA.com play-by-play with the video time of each action (when used).
+* **Events**: possession changes, rebounds, shots (made, points, shooter), timeouts; each with the
+  official action it matched (pbp_join.py): who, what, made, points.
+* **Players**: one row per player id: team, when seen, time tracked, distance, speeds, time on the
+  ball, and the official player's name where the play-by-play names the id.
+* **Play-by-play**: the official NBA.com play-by-play, every action at its moment in the video, the
+  tracked event and player it matched, who had the ball after it and both teams' five on the court.
+* **Lineups**: each five on the court (stints): period, game clock on and off, game seconds.
 
 Written row by row with XlsxWriter's constant-memory mode, so a full game (about 72,000 samples)
 needs little memory. The long table (tracking.parquet / .csv, one row per sample per object, ~800,000
@@ -45,7 +49,22 @@ GUIDE = [
     ("Events", "event, cause, team, player_id", "possession_change (made_shot, defensive_rebound, steal_or_turnover), offensive_rebound, shot, timeout"),
     ("Events", "made, points, shot_distance_m, confirmed, replay_suspect", "shots reaching the rim; confirmed = the other team inbounded"),
     ("Players", "player_id", "one id per tracked player stretch: ids restart at camera cuts, so one real player has several ids over a game"),
-    ("Play-by-play", "period, clock_s, action, time_s", "NBA.com's official play-by-play; time_s = where it happens in the video"),
+    ("Tracking 10 Hz", "pbp_possession, pbp_event", "official: team with the ball, and the play-by-play's actions at this sample"),
+    ("Tracking 10 Hz", "away_on_court, home_on_court", "official: each team's five on the court (from substitutions)"),
+    ("Events", "pbp_action, pbp_player, pbp_made, pbp_points, pbp_dt_s",
+     "the official action the tracked event matched; pbp_dt_s = tracked minus official time (s)"),
+    ("Events", "player_name", "the official name of the tracked player (when the play-by-play names the id)"),
+    ("Players", "player_name, name_votes, votes_total",
+     "official name by vote over matched shots, rebounds and steals (60% of the id's votes)"),
+    ("Play-by-play", "period, game_clock, action, player, description", "NBA.com's official play-by-play"),
+    ("Play-by-play", "time_s, sample, frame, placed_by",
+     "where the action happens in the video, and how that was found: tracked event, score bug, clock stop, "
+     "game clock (the second the clock shows), stoppage order"),
+    ("Play-by-play", "tracked_event, tracked_player_id, tracked_dt_s",
+     "the matching row of the Events sheet (0 = first row), its tracked player, tracked minus official time (s)"),
+    ("Play-by-play", "possession_after, away_on_court, home_on_court", "team with the ball after the action; each five"),
+    ("Lineups", "players, start_clock_s, end_clock_s, game_seconds, starters_source",
+     "one row per five and team; how the period's starters were found (play-by-play, box score, guess)"),
 ]
 
 
@@ -70,7 +89,7 @@ def _clean(df: pd.DataFrame) -> list[list]:
 def _bools(df: pd.DataFrame) -> pd.DataFrame:
     """CSV round trips turn nullable booleans into "True"/"False" text: make them booleans again."""
     for c in df.columns:
-        if df[c].dtype == object:
+        if df[c].dtype == object or pd.api.types.is_string_dtype(df[c]):
             vals = set(df[c].dropna().unique())
             if vals and vals <= {"True", "False", True, False}:
                 df[c] = df[c].map({"True": True, "False": False, True: True, False: False})
@@ -153,6 +172,7 @@ def game_rows(info: dict, diag: dict, game: dict) -> list[tuple]:
     t = diag.get("teams") or {}
     if t.get("colours"):
         rows.append(("Jersey colours (Team A, Team B)", " and ".join(t["colours"])))
+    rows += join_rows(gs.get("pbp_join") or game.get("pbp_join") or {})
     rows += [
         ("Video duration (min)", round(diag.get("duration_s", 0) / 60, 1)),
         ("Frames processed / fps", f"{diag.get('frames')} at {diag.get('fps')}"),
@@ -175,6 +195,36 @@ def game_rows(info: dict, diag: dict, game: dict) -> list[tuple]:
     return rows
 
 
+def join_rows(j: dict) -> list[tuple]:
+    """The Game sheet's rows for the play-by-play joined to the tracking (pbp_join.checks)."""
+    if not j:
+        return []
+    frac = lambda a, b: f"{j.get(a, 0)} of {j.get(b, 0)}" if j.get(b) is not None else None
+    pct = lambda k: f"{j[k]:.0%}" if j.get(k) is not None else None
+    lu = j.get("lineups") or {}
+    starters = "; ".join(f"Q{p}: " + ", ".join(f"{t} {v}" for t, v in d.items())
+                         for p, d in sorted((lu.get("starters") or {}).items(), key=lambda kv: int(kv[0])))
+    rows = [("Play-by-play joined to the tracking", ""),
+            ("  official baskets in the video found by the tracker", frac("official_baskets_found", "official_baskets_in_video")),
+            ("  official shots in the video found by the tracker", frac("official_shots_found", "official_shots_in_video")),
+            ("  tracked makes that are official baskets or free throws", frac("tracked_makes_official", "tracked_makes")),
+            ("  made or missed: tracker agrees", pct("shot_result_agreement")),
+            ("  2 or 3 points: tracker agrees", pct("points_agreement")),
+            ("  shot distance: tracker off by (median, m)", j.get("shot_distance_error_m")),
+            ("  possession: tracker agrees (share of samples)", pct("possession_agreement")),
+            ("  matched events, by kind", ", ".join(f"{k} {v}" for k, v in (j.get("matched") or {}).items()) or None),
+            ("  tracked minus official time (median s)",
+             ", ".join(f"{k} {v:+.1f}" for k, v in (j.get("offset_s_median") or {}).items()) or None),
+            ("  how each action was placed in the video", ", ".join(f"{k} {v}" for k, v in (j.get("placed_by") or {}).items())),
+            ("  both fives known at", f"{lu.get('actions_with_both_fives', 0):.0%} of actions" if lu else None),
+            ("  period starters from", starters or None),
+            ("  tracked player ids named", f"{j.get('named_players', 0)}: {', '.join(j.get('names') or [])}"),
+            ("  box score", j.get("boxscore"))]
+    for t, d in sorted((j.get("jersey_sides") or {}).items()):
+        rows.append((f"  Team {'AB'[int(t)]} (jersey) is", f"{d['side']} {d.get('team') or ''} ({d['votes']} of {d['of']} votes)"))
+    return [(k, v) for k, v in rows if v is not None]
+
+
 def write_workbook(out_dir: str | Path, xlsx: str | Path, info: Optional[dict] = None, hz: float = 10.0) -> Path:
     """The workbook for one game from its output folder. info: label, title, file, date, game_id,
     game_id_source (batch.Game.info()). Written to a temporary name and renamed, so a workbook under
@@ -188,7 +238,9 @@ def write_workbook(out_dir: str | Path, xlsx: str | Path, info: Optional[dict] =
     events = pd.read_csv(out_dir / "events.csv") if (out_dir / "events.csv").exists() else pd.DataFrame()
     tracking = pd.read_parquet(out_dir / "tracking.parquet",
                                columns=["sample", "time_s", "object", "id", "team", "x_m", "y_m", "speed_mps", "has_ball"])
-    pbp = pd.read_csv(out_dir / "pbp_aligned.csv") if (out_dir / "pbp_aligned.csv").exists() else None
+    pbp = _bools(pd.read_csv(out_dir / "pbp_aligned.csv", low_memory=False)) if (out_dir / "pbp_aligned.csv").exists() else None
+    lineups = pd.read_csv(out_dir / "lineups.csv") if (out_dir / "lineups.csv").exists() else None
+    names = pd.read_csv(out_dir / "player_names.csv") if (out_dir / "player_names.csv").exists() else None
 
     xlsx.parent.mkdir(parents=True, exist_ok=True)
     tmp = xlsx.with_name(xlsx.stem + ".tmp.xlsx")
@@ -203,10 +255,15 @@ def write_workbook(out_dir: str | Path, xlsx: str | Path, info: Optional[dict] =
         if v is not None and not (isinstance(v, float) and math.isnan(v)):
             ws.write(i, 1, v if isinstance(v, (int, float, str)) else str(v))
     _sheet(wb, "Tracking 10 Hz", wide, freeze_cols=2)
-    _sheet(wb, "Events", events)
-    _sheet(wb, "Players", player_summary(tracking, hz))
+    _sheet(wb, "Events", _bools(events) if len(events) else events, widths={"pbp_description": 50})
+    players = player_summary(tracking, hz)
+    if names is not None and len(names):
+        players = players.merge(names[["player_id", "player_name", "name_votes", "votes_total"]], on="player_id", how="left")
+    _sheet(wb, "Players", players)
     if pbp is not None and len(pbp):
-        _sheet(wb, "Play-by-play", pbp, widths={"description": 50})
+        _sheet(wb, "Play-by-play", pbp, widths={"description": 50, "away_on_court": 60, "home_on_court": 60})
+    if lineups is not None and len(lineups):
+        _sheet(wb, "Lineups", lineups, widths={"players": 60})
     wb.close()
     tmp.replace(xlsx)
     return xlsx

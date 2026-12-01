@@ -107,6 +107,10 @@ class GameState:
     game_id: str | None = None       # NBA.com game id or game address; None: from the file name (id, or date + teams)
     pbp: bool = True                 # fetch the game's official play-by-play from NBA.com when the game is known
     pbp_file: str | None = None      # a play-by-play JSON saved from NBA.com, instead of fetching
+    boxscore: bool = True            # also fetch the box score: full names, jersey numbers, who starts each period
+    join: bool = True                # join the play-by-play to the tracking: moments, matched events, lineups, names
+    bug_lag_s: float = 1.0           # the bug's score changes this long after the ball goes in
+    match_window_s: float = 3.0      # a detected event and an official action this close in time (s) can be one
 
 
 @dataclass

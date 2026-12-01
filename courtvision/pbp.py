@@ -31,6 +31,7 @@ import gzip
 import json
 import logging
 import re
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -58,7 +59,11 @@ HEADERS = {   # what a browser on NBA.com sends; NBA Stats refuses requests with
     "Connection": "keep-alive",
 }
 PBP_COLUMNS = ["order", "period", "clock_s", "team", "side", "action", "sub_type", "made", "points",
-               "score_away", "score_home", "player", "description"]
+               "score_away", "score_home", "player", "description",
+               # who else took part, and more about the shot (empty where the source does not say)
+               "action_number", "person_id", "assist", "assist_id", "steal", "steal_id", "block", "block_id",
+               "foul_drawn", "foul_drawn_id", "sub_in", "sub_in_id", "sub_out", "sub_out_id",
+               "shot_value", "shot_distance_ft", "x_legacy", "y_legacy", "ft_n", "ft_of", "possession_team"]
 RULES_2017_SEASON = 2017   # first season of the current timeout rules (2017-18)
 
 
@@ -207,22 +212,24 @@ def resolve_game_id(setting, video_name: str, bug_teams: Optional[list[str]] = N
 # --------------------------------------------------------------------------- fetch and normalise
 
 def fetch(game_id: str, cache_dir: Optional[str | Path] = None, timeout: float = 30,
-          pbp_file: Optional[str | Path] = None) -> tuple[Optional[pd.DataFrame], str]:
+          pbp_file: Optional[str | Path] = None, roster: Optional[pd.DataFrame] = None
+          ) -> tuple[Optional[pd.DataFrame], str]:
     """(normalised play-by-play, source) or (None, reason). The raw JSON is kept in cache_dir so
-    a re-run does not fetch again."""
+    a re-run does not fetch again. roster: the box score's players (fetch_boxscore), for names."""
     if pbp_file:
-        return normalize(json.loads(Path(pbp_file).read_text())), f"file {Path(pbp_file).name}"
+        return normalize(json.loads(Path(pbp_file).read_text()), roster), f"file {Path(pbp_file).name}"
     cache = Path(cache_dir) / f"pbp_{game_id}.json" if cache_dir else None
     if cache is not None and cache.exists():
         js = json.loads(cache.read_text())
-        return normalize(js), js.get("_source", "cache")
+        return normalize(js, roster), js.get("_source", "cache")
     errors = []
     for name, url in [("NBA.com live data", LIVE_URL), ("NBA Stats playbyplayv3", STATS_URL)]:
         try:
             js = _get(url.format(game_id=game_id), timeout)
-            df = normalize(js)
+            df = normalize(js, roster)
             if not len(df):
                 raise ValueError("no actions")
+            df.attrs["game_id"] = df.attrs.get("game_id") or game_id
             if cache is not None:
                 cache.parent.mkdir(parents=True, exist_ok=True)
                 cache.write_text(json.dumps({**js, "_source": name}))
@@ -230,6 +237,130 @@ def fetch(game_id: str, cache_dir: Optional[str | Path] = None, timeout: float =
         except Exception as e:  # noqa: BLE001 - try the next source
             errors.append(f"{name}: {type(e).__name__} {e}"[:200])
     return None, "; ".join(errors)
+
+
+# --------------------------------------------------------------------------- box score: players and starters
+
+BOX_V3_URL = ("https://stats.nba.com/stats/boxscoretraditionalv3?GameID={game_id}&LeagueID=00&StartPeriod=0"
+              "&EndPeriod=0&StartRange={start}&EndRange={end}&RangeType={range_type}")
+BOX_V2_URL = ("https://stats.nba.com/stats/boxscoretraditionalv2?GameID={game_id}&StartPeriod=0&EndPeriod=0"
+              "&StartRange={start}&EndRange={end}&RangeType={range_type}")
+BOX_LIVE_URL = "https://cdn.nba.com/static/json/liveData/boxscore/boxscore_{game_id}.json"
+BOX_COLUMNS = ["person_id", "team", "first_name", "family_name", "name_i", "jersey", "starter", "seconds"]
+
+
+def _minutes_s(v) -> float:
+    """ "PT24M10.00S", "24:10" or "24" (minutes) -> seconds; NaN when blank."""
+    s = str(v if v is not None else "").strip()
+    if not s:
+        return np.nan
+    c = _clock_s(s)
+    if not np.isnan(c):
+        return c
+    try:
+        return float(s) * 60
+    except ValueError:
+        return np.nan
+
+
+def parse_boxscore(js: dict) -> pd.DataFrame:
+    """Players from any of the three box score formats (stats v3, stats v2, live data)."""
+    rows = []
+    if "boxScoreTraditional" in js:                                   # stats v3
+        b = js["boxScoreTraditional"]
+        for side in ("awayTeam", "homeTeam"):
+            t = b.get(side) or {}
+            for p in t.get("players") or []:
+                st = p.get("statistics") or {}
+                rows.append({"person_id": p.get("personId"), "team": t.get("teamTricode"),
+                             "first_name": p.get("firstName"), "family_name": p.get("familyName"),
+                             "name_i": p.get("nameI"), "jersey": p.get("jerseyNum"),
+                             "starter": bool(str(p.get("position") or "").strip()),
+                             "seconds": _minutes_s(st.get("minutes"))})
+    elif "resultSets" in js:                                          # stats v2
+        rs = {r["name"]: r for r in js["resultSets"]}.get("PlayerStats") or js["resultSets"][0]
+        for row in rs["rowSet"]:
+            r = dict(zip(rs["headers"], row))
+            name = str(r.get("PLAYER_NAME") or "")
+            first, _, family = name.partition(" ")
+            rows.append({"person_id": r.get("PLAYER_ID"), "team": r.get("TEAM_ABBREVIATION"), "first_name": first,
+                         "family_name": family or first, "name_i": f"{first[:1]}. {family}" if family else name,
+                         "jersey": None, "starter": bool(str(r.get("START_POSITION") or "").strip()),
+                         "seconds": _minutes_s(r.get("MIN"))})
+    elif "game" in js:                                                # live data
+        g = js["game"]
+        for side in ("awayTeam", "homeTeam"):
+            t = g.get(side) or {}
+            for p in t.get("players") or []:
+                st = p.get("statistics") or {}
+                rows.append({"person_id": p.get("personId"), "team": t.get("teamTricode"),
+                             "first_name": p.get("firstName"), "family_name": p.get("familyName"),
+                             "name_i": p.get("nameI"), "jersey": p.get("jerseyNum"),
+                             "starter": str(p.get("starter")) in ("1", "True", "true"),
+                             "seconds": _minutes_s(st.get("minutes"))})
+    df = pd.DataFrame(rows, columns=BOX_COLUMNS)
+    df["person_id"] = pd.to_numeric(df.person_id, errors="coerce")
+    df = df[df.person_id.notna() & df.team.notna()].copy()
+    df["person_id"] = df.person_id.astype(int)
+    for c in ("first_name", "family_name", "name_i", "jersey"):
+        df[c] = df[c].astype(object).where(df[c].notna(), None)
+    return df.reset_index(drop=True)
+
+
+def fetch_boxscore(game_id: str, cache_dir: Optional[str | Path] = None, timeout: float = 30,
+                   start: int = 0, end: int = 0) -> tuple[Optional[pd.DataFrame], str]:
+    """(players, source) or (None, reason): the whole game's box score, or (start, end in tenths of a
+    second of game time from the opening tip) only who played in that range. Cached like the
+    play-by-play."""
+    ranged = bool(start or end)
+    name = f"box_{game_id}" + (f"_{start}_{end}" if ranged else "") + ".json"
+    cache = Path(cache_dir) / name if cache_dir else None
+    if cache is not None and cache.exists():
+        js = json.loads(cache.read_text())
+        return parse_boxscore(js), js.get("_source", "cache")
+    sources = [("NBA Stats boxscoretraditionalv3", BOX_V3_URL), ("NBA Stats boxscoretraditionalv2", BOX_V2_URL)]
+    if not ranged:
+        sources = [("NBA.com live data", BOX_LIVE_URL)] + sources
+    errors = []
+    for src, url in sources:
+        try:
+            js = _get(url.format(game_id=game_id, start=start, end=end, range_type=2 if ranged else 0), timeout)
+            df = parse_boxscore(js)
+            if not len(df):
+                raise ValueError("no players")
+            if cache is not None:
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_text(json.dumps({**js, "_source": src}))
+            return df, src
+        except Exception as e:  # noqa: BLE001 - try the next source
+            errors.append(f"{src}: {type(e).__name__} {e}"[:200])
+    return None, "; ".join(errors)
+
+
+def period_start_tenths(period: int) -> int:
+    """Game time at a period's start, in tenths of a second from the opening tip."""
+    return 7200 * (period - 1) if period <= 4 else 4 * 7200 + 3000 * (period - 5)
+
+
+def starters_from_box(df: pd.DataFrame, period: int, cache_dir=None, timeout: float = 30
+                      ) -> tuple[Optional[dict], str]:
+    """({tricode: [5 ids]}, source) for a period from the box score over its first seconds (until
+    the first action with a later game clock, as pbpstats does), or (None, why)."""
+    rows = df[df.period == period]
+    length = 720.0 if period <= 4 else 300.0
+    later = rows.clock_s[rows.clock_s < length - 1e-6]
+    first = float(later.iloc[0]) if len(later) else length - 1.0
+    start = period_start_tenths(period)
+    end = start + max(int(round((length - first) * 10)), 10)
+    box, src = fetch_boxscore(str(df.attrs.get("game_id") or ""), cache_dir, timeout, start, end) \
+        if df.attrs.get("game_id") else (None, "no game id")
+    if box is None:
+        return None, src
+    played = box[box.seconds.fillna(0) > 0]
+    out = {t: g.person_id.astype(int).tolist() for t, g in played.groupby("team")}
+    if len(out) != 2 or any(len(v) != 5 for v in out.values()):
+        return None, f"{src}: {', '.join(f'{t} {len(v)}' for t, v in out.items()) or 'nobody'} played in the range"
+    return out, src
 
 
 def _clock_s(v) -> float:
@@ -244,17 +375,65 @@ def _clock_s(v) -> float:
 
 _ACTIONS = {"madeshot": "shot", "missedshot": "shot", "2pt": "shot", "3pt": "shot", "freethrow": "free_throw",
             "jumpball": "jump_ball", "instantreplay": "instant_replay"}
+_KNOWN = {"shot", "free_throw", "rebound", "turnover", "steal", "block", "foul", "violation", "substitution",
+          "timeout", "jump_ball", "instant_replay", "ejection", "period", "game", "stoppage", "memo"}
+# Rows without an action type (playbyplayv3 gives a steal or a block its own row, typed ""), by text.
+_BY_TEXT = [(re.compile(p, re.I), a) for p, a in [
+    (r"^SUB\b", "substitution"), (r"\bSTEAL\b", "steal"), (r"\bBLOCK\b", "block"), (r"\bREBOUND\b", "rebound"),
+    (r"\bTimeout\b", "timeout"), (r"^Jump Ball", "jump_ball"), (r"\bTurnover\b", "turnover"),
+    (r"\bFree Throw\b", "free_throw"), (r"\bFOUL\b", "foul"), (r"\bViolation\b", "violation"),
+    (r"\bEjection\b", "ejection"), (r"Instant Replay", "instant_replay"), (r"\(\d+ PTS\)|^MISS ", "shot")]]
+_SUB = re.compile(r"^SUB:\s*(.+?)\s+FOR\s+(.+?)\s*$", re.I)                 # v3: "SUB: Iguodala FOR Green"
+_SUB_LIVE = re.compile(r"^SUB\s+(in|out)\s*:\s*(.+?)\s*$", re.I)            # live: "SUB in: Iguodala"
+_AST = re.compile(r"\(([^()]+?)\s+\d+\s+AST\)")                             # "... (3 PTS) (Green 2 AST)"
+_FT = re.compile(r"(\d)\s*of\s*(\d)", re.I)                                 # "Free Throw 2 of 2"
+_DIST = re.compile(r"(\d+)'")
+_TEAM_IDS = (1610612700, 1610612799)    # NBA team ids: a team rebound's or team turnover's "person"
 
 
-def normalize(js: dict) -> pd.DataFrame:
-    """One table from either source (live data feed or playbyplayv3)."""
+def _person(v) -> Optional[int]:
+    """A player's NBA.com person id; None for 0, blanks and team ids."""
+    try:
+        i = int(float(v))
+    except (TypeError, ValueError):
+        return None
+    return i if i > 0 and not (_TEAM_IDS[0] <= i <= _TEAM_IDS[1]) else None
+
+
+def name_key(name) -> str:
+    """A name for matching: "D'Angelo Russell Jr." -> "dangelo russell"; "Gilgeous-Alexander" -> "gilgeous alexander"."""
+    s = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode().lower()
+    s = re.sub(r"[.'`]", "", s).replace("-", " ")
+    s = re.sub(r"[^a-z ]", " ", s)
+    words = [w for w in s.split() if w not in ("jr", "sr", "ii", "iii", "iv")]
+    return " ".join(words)
+
+
+def _first(*vals):
+    for v in vals:
+        if v is not None and not (isinstance(v, float) and np.isnan(v)) and str(v).strip() != "":
+            return v
+    return None
+
+
+def normalize(js: dict, roster: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """One table from either source (live data feed or playbyplayv3). Who else took part (assist,
+    steal, block, foul drawn, substitutions in and out) comes from the live feed's fields, or from
+    the description ("(Green 2 AST)", "SUB: Iguodala FOR Green") matched to the players in the game,
+    or to ``roster`` (the box score, fetch_boxscore) when given."""
     actions = (js.get("game") or {}).get("actions") or []
+    tricode = {}
+    for a in actions:
+        if a.get("teamId") and a.get("teamTricode"):
+            tricode[str(a["teamId"])] = a["teamTricode"]
     rows = []
     for i, a in enumerate(actions):
         raw = str(a.get("actionType") or "")
         key = raw.lower().replace(" ", "").replace("_", "")
         action = _ACTIONS.get(key, key or "other")
         desc = str(a.get("description") or "")
+        if action not in _KNOWN:
+            action = next((name for pat, name in _BY_TEXT if pat.search(desc)), action)
         result = str(a.get("shotResult") or "").lower()
         made = None
         if action in ("shot", "free_throw"):
@@ -264,18 +443,43 @@ def normalize(js: dict) -> pd.DataFrame:
                 made = key == "madeshot"
             else:
                 made = not desc.upper().startswith("MISS")
-        points = 0
-        if made:
-            points = 1 if action == "free_throw" else (
-                3 if key == "3pt" or str(a.get("shotValue")) == "3" or "3PT" in desc.upper() else 2)
+        three = key == "3pt" or str(a.get("shotValue")) == "3" or "3PT" in desc.upper()
+        value = (1 if action == "free_throw" else 3 if three else 2) if action in ("shot", "free_throw") else None
+        points = value if made else 0
         sub = " ".join(str(a.get(k) or "") for k in ("subType", "descriptor")).strip()
-        rows.append({
-            "order": a.get("orderNumber") or a.get("actionNumber") or i, "period": int(a.get("period") or 0),
-            "clock_s": _clock_s(a.get("clock")), "team": a.get("teamTricode") or None,
-            "location": a.get("location") or None, "action": action, "sub_type": sub, "made": made,
-            "points": points, "score_away": pd.to_numeric(a.get("scoreAway"), errors="coerce"),
-            "score_home": pd.to_numeric(a.get("scoreHome"), errors="coerce"),
-            "player": a.get("playerNameI") or a.get("playerName") or None, "description": desc})
+        ft = _FT.search(f"{sub} {desc}") if action == "free_throw" else None
+        dist = pd.to_numeric(a.get("shotDistance"), errors="coerce")
+        if action == "shot" and (pd.isna(dist) or (dist == 0 and _DIST.search(desc))):
+            m = _DIST.search(desc)
+            dist = float(m[1]) if m else (0.0 if action == "shot" and "dunk" in desc.lower() else np.nan)
+        person = _person(a.get("personId"))
+        r = {"order": a.get("orderNumber") or a.get("actionNumber") or i, "period": int(a.get("period") or 0),
+             "clock_s": _clock_s(a.get("clock")), "team": a.get("teamTricode") or None,
+             "location": a.get("location") or None, "action": action, "sub_type": sub, "made": made,
+             "points": points, "score_away": pd.to_numeric(a.get("scoreAway"), errors="coerce"),
+             "score_home": pd.to_numeric(a.get("scoreHome"), errors="coerce"),
+             "player": _first(a.get("playerNameI"), a.get("playerName")), "description": desc,
+             "action_number": pd.to_numeric(a.get("actionNumber"), errors="coerce"), "person_id": person,
+             "_last": a.get("playerName") or None,
+             "assist": a.get("assistPlayerNameInitial") or None, "assist_id": _person(a.get("assistPersonId")),
+             "steal": a.get("stealPlayerName") or None, "steal_id": _person(a.get("stealPersonId")),
+             "block": a.get("blockPlayerName") or None, "block_id": _person(a.get("blockPersonId")),
+             "foul_drawn": a.get("foulDrawnPlayerName") or None, "foul_drawn_id": _person(a.get("foulDrawnPersonId")),
+             "sub_in": None, "sub_in_id": None, "sub_out": None, "sub_out_id": None,
+             "shot_value": value, "shot_distance_ft": dist if action == "shot" else np.nan,
+             "x_legacy": pd.to_numeric(a.get("xLegacy"), errors="coerce") if action == "shot" else np.nan,
+             "y_legacy": pd.to_numeric(a.get("yLegacy"), errors="coerce") if action == "shot" else np.nan,
+             "ft_n": int(ft[1]) if ft else None, "ft_of": int(ft[2]) if ft else None,
+             "possession_team": tricode.get(str(a.get("possession") or ""))}
+        if action == "shot" and made and not r["assist"] and (m := _AST.search(desc)):
+            r["assist"] = m[1].strip()
+        if action == "substitution":
+            if (m := _SUB.match(desc)):
+                r["sub_in"], r["sub_out"] = m[1], m[2]
+            elif (m := _SUB_LIVE.match(desc)) or sub.lower() in ("in", "out"):
+                kind = (m[1] if m else sub).lower()
+                r[f"sub_{kind}"], r[f"sub_{kind}_id"] = (r["player"] or (m[2] if m else None)), person
+        rows.append(r)
     if not rows:
         return pd.DataFrame(columns=PBP_COLUMNS)
     df = pd.DataFrame(rows)
@@ -285,7 +489,109 @@ def normalize(js: dict) -> pd.DataFrame:
     sides = home_away(df)
     df["side"] = df.team.map(lambda t: sides.get(t))
     df.attrs["teams"] = {v: k for k, v in sides.items()}
-    return df[PBP_COLUMNS]
+    df.attrs["game_id"] = str((js.get("game") or {}).get("gameId") or "") or None
+    _link_players(df, roster)
+    for c in ["action_number", "person_id", "assist_id", "steal_id", "block_id", "foul_drawn_id", "sub_in_id",
+              "sub_out_id", "shot_value", "ft_n", "ft_of"]:
+        df[c] = pd.to_numeric(df[c], errors="coerce").astype("Int64")
+    out = df[PBP_COLUMNS]
+    out.attrs = dict(df.attrs)
+    return out
+
+
+def players_in(df: pd.DataFrame, roster: Optional[pd.DataFrame] = None) -> pd.DataFrame:
+    """Every player the play-by-play names: person_id, team, name ("S. Curry"), last ("Curry"),
+    plus first_name, family_name and jersey when a box score roster is given."""
+    seen: dict[int, dict] = {}
+    if roster is not None and len(roster):
+        for r in roster.itertuples():
+            seen[int(r.person_id)] = {"person_id": int(r.person_id), "team": r.team, "name": r.name_i,
+                                      "last": r.family_name, "first_name": r.first_name,
+                                      "family_name": r.family_name, "jersey": r.jersey}
+    last = df["_last"] if "_last" in df else pd.Series([None] * len(df), index=df.index)
+    for pid, team, name, ln, action in zip(df.person_id, df.team, df.player, last, df.action):
+        if pid is None or pd.isna(pid) or action == "jump_ball" or not isinstance(team, str):
+            continue     # a jump ball's team is the team that won it, not always the player's
+        d = seen.setdefault(int(pid), {"person_id": int(pid), "team": team, "name": name, "last": ln})
+        d["name"] = d.get("name") or name
+        d["last"] = d.get("last") or ln
+    cols = ["person_id", "team", "name", "last", "first_name", "family_name", "jersey"]
+    return pd.DataFrame(list(seen.values())).reindex(columns=cols) if seen else pd.DataFrame(columns=cols)
+
+
+def resolve_name(name, team: Optional[str], players: pd.DataFrame) -> Optional[int]:
+    """The person id of a player named in a description ("Green", "D. Green", "Mar. Morris",
+    "Draymond Green") among a team's players, or None when no one or more than one matches."""
+    k = name_key(name)
+    if not k or not len(players):
+        return None
+    cands = players[players.team == team] if team else players
+    keys = {c: cands[c].map(name_key) for c in ("name", "last", "family_name") if c in cands}
+    if "first_name" in cands:
+        keys["full"] = (cands.first_name.fillna("") + " " + cands.family_name.fillna("")).map(name_key)
+    for col in ("name", "full", "last", "family_name"):
+        if col in keys:
+            hit = cands.person_id[keys[col] == k].unique()
+            if len(hit) == 1:
+                return int(hit[0])
+            if len(hit) > 1:
+                return None
+    m = re.match(r"^([a-z]+) (.+)$", k)     # an initial or a short first name: "mar morris", "d green"
+    if m and "last" in keys:
+        same = cands[(keys["last"] == m[2])]
+        first = same.first_name.fillna("").map(name_key) if "first_name" in same else pd.Series("", index=same.index)
+        initial = same.name.fillna("").map(name_key).str[:1]
+        ok = same[(first.str.startswith(m[1]) & (first != "")) | ((first == "") & (initial == m[1][:1]))]
+        if ok.person_id.nunique() == 1:
+            return int(ok.person_id.iloc[0])
+    return None
+
+
+def _link_players(df: pd.DataFrame, roster: Optional[pd.DataFrame]) -> None:
+    """Fill in who: the incoming and outgoing players of a v3 substitution, v3 assists, and each
+    turnover's steal and each missed shot's block from their own rows (v3 gives them a row of their
+    own with the same action number). Players named only in a description get a negative id."""
+    players = players_in(df, roster)
+    df.attrs["players"] = players.astype(object).where(players.notna(), None).to_dict("records")
+    teams = [t for t in df.attrs.get("teams", {}).values()]
+    other = lambda t: next((x for x in teams if x != t), None)
+    names: dict[tuple, int] = {}
+
+    def pid(name, team):
+        p = resolve_name(name, team, players)
+        if p is not None:
+            return p
+        k = (team, name_key(name))
+        return names.setdefault(k, -(len(names) + 1))
+
+    display = dict(zip(players.person_id, players.name))
+    for i in df.index[(df.action == "substitution") & df.sub_in.notna() & df.sub_out.notna()]:
+        team, own = df.at[i, "team"], df.at[i, "person_id"]
+        x, y = df.at[i, "sub_in"], df.at[i, "sub_out"]
+        own_keys = {name_key(df.at[i, "player"]), name_key(df.at[i, "_last"])} - {""}
+        if own is not None and not pd.isna(own) and name_key(x) in own_keys:
+            df.at[i, "sub_in_id"], df.at[i, "sub_out_id"] = own, pid(y, team)
+        elif own is not None and not pd.isna(own):
+            df.at[i, "sub_in_id"], df.at[i, "sub_out_id"] = pid(x, team), own   # v2/v3: the person is the one going out
+        else:
+            df.at[i, "sub_in_id"], df.at[i, "sub_out_id"] = pid(x, team), pid(y, team)
+    for i in df.index[df.assist.notna() & df.assist_id.isna()]:
+        df.at[i, "assist_id"] = pid(df.at[i, "assist"], df.at[i, "team"])
+    for kind, base in (("steal", "turnover"), ("block", "shot")):
+        rows = df.index[(df.action == kind) & df.person_id.notna()]
+        for i in rows:
+            same = df.index[(df.action == base) & (df.period == df.at[i, "period"]) &
+                            (df.clock_s == df.at[i, "clock_s"]) & (df.team == other(df.at[i, "team"]))]
+            if pd.notna(df.at[i, "action_number"]):     # v3: the same action number as its turnover or shot
+                by_num = [j for j in same if df.at[j, "action_number"] == df.at[i, "action_number"]]
+                same = by_num or list(same)
+            for j in list(same)[-1:] if len(same) else []:
+                if df.at[j, f"{kind}_id"] is None or pd.isna(df.at[j, f"{kind}_id"]):
+                    df.at[j, f"{kind}_id"], df.at[j, kind] = df.at[i, "person_id"], df.at[i, "player"]
+    for col in ("sub_in", "sub_out", "assist", "steal", "block", "foul_drawn"):
+        ids = df[f"{col}_id"]
+        df[col] = [display.get(int(p), n) if p is not None and not pd.isna(p) else n for p, n in zip(ids, df[col])]
+    df.attrs["name_only"] = {v: k for k, v in names.items()}
 
 
 def home_away(df: pd.DataFrame) -> dict[str, str]:
@@ -518,5 +824,5 @@ def _timeout_events(tos: pd.DataFrame, fps: float, hz: float, charged: Optional[
         rows.append({"frame": int(round(r.sample_start / hz * fps)), "time_s": round(r.sample_start / hz, 3),
                      "event": "timeout", "team": -1, "player_id": -1, "cause": cause, "made": False, "points": 0,
                      "shot_distance_m": np.nan, "x_m": np.nan, "y_m": np.nan, "confirmed": True,
-                     "replay_suspect": False})
+                     "replay_suspect": False, "pbp_order": r.order})
     return pd.DataFrame(rows)
