@@ -6,7 +6,7 @@ on-court player and the ball, ten times a second.
 ```
 broadcast video ─► detect players, referees, ball, hoop (every frame)
                 ─► court keypoints ─► image-to-court mapping, carried through pans by camera motion
-                ─► track ids (camera-compensated, restarted at cuts) ─► teams by jersey colour
+                ─► track ids (camera-compensated, restarted at cuts) ─► teams by jersey colour, referees
                 ─► player court positions (relinked, Kalman/RTS-smoothed, 5 a team) ─► ball court position
                 ─► possession changes, shots and makes ─► resample to 10 Hz, speed and acceleration
                 ─► tracking.parquet, tracking_wide.csv, events.csv
@@ -42,6 +42,8 @@ Also written per run:
   ids, team colours, speed and acceleration under each player (red above 10 m/s), the ball's
   speed, a possession banner, flashes for possession changes and shots, and a minimap with
   velocity arrows.
+* `teams.jpg`: one crop per player track in rows by team (Team A wears the lighter jersey), then
+  the referees, to check the jersey-colour split by eye; unsure tracks have a red frame.
 
 Starting point: [abdullahtarek/basketball_analysis](https://github.com/abdullahtarek/basketball_analysis).
 What CourtVision does beyond it:
@@ -112,7 +114,7 @@ courtvision/
   track.py        camera-compensated tracking of players and referees
   kinematics.py   speed and acceleration on the 10 Hz paths
   events.py       possession changes, shots and makes
-  teams.py        team by jersey colour
+  teams.py        team by jersey colour (torso colour histograms, floor ignored, vote per track), referees
   positions.py    court positions: project, relink, smooth, speed
   ball.py         ball: image track, holder, court position
   output.py       the 10 Hz table and its coverage

@@ -37,15 +37,23 @@ def iter_frames(path: str | Path) -> Iterator[np.ndarray]:
         cap.release()
 
 
-def read_frames_at(path: str | Path, wanted: list[int]) -> dict[int, np.ndarray]:
-    """{frame index: frame} for a sorted list of indices, in one sequential pass."""
-    want, out = set(wanted), {}
+def iter_frames_at(path: str | Path, wanted) -> Iterator[tuple[int, np.ndarray]]:
+    """(frame index, frame) for the wanted indices, in one sequential pass, one frame in memory at
+    a time (a long clip's sampled frames would not all fit)."""
+    want = set(int(w) for w in wanted)
+    if not want:
+        return
+    last = max(want)
     for i, frame in enumerate(iter_frames(path)):
         if i in want:
-            out[i] = frame
-            if len(out) == len(want):
-                break
-    return out
+            yield i, frame
+        if i >= last:
+            break
+
+
+def read_frames_at(path: str | Path, wanted: list[int]) -> dict[int, np.ndarray]:
+    """{frame index: frame} for a sorted list of indices, in one sequential pass."""
+    return dict(iter_frames_at(path, wanted))
 
 
 def save_video(frames, path: str | Path, fps: float) -> None:

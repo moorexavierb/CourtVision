@@ -43,6 +43,15 @@ tracking:
   speed_window_s: 0.5        # Savitzky-Golay window for speed on the 10 Hz path
   accel_window_s: 1.0        # wider window for acceleration (a second derivative is noisier)
 
+teams:                   # jersey colour (courtvision/teams.py)
+  crops_per_track: 12    # torso crops per track, spread over its life...
+  crops_every: 60        # ...or one every this many frames on long tracks...
+  max_crops_per_track: 40  # ...up to this many
+  max_occlusion: 0.3     # prefer views whose torso is covered less than this by someone in front
+  palette_size: 24       # colours the jersey histograms are built on
+  min_on_court: 0.5      # tracks on the court less than this share of the time don't shape the teams
+  referee_ratio: 0.7     # a "player" this much closer to the referees' colours than any team's is a referee (0: off)
+
 ball:
   max_speed_px: 90       # per frame; faster jumps are false detections
   max_gap_frames: 20     # image-space gaps up to this are interpolated
