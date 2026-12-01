@@ -105,6 +105,7 @@ class GameState:
     home_first: bool = False         # US broadcasts list the away team first (left or top); True if this one doesn't
     max_carry_s: float = 5.0         # bug off screen or unreadable: the last reading is carried this long
     game_id: str | None = None       # NBA.com game id or game address; None: from the file name (id, or date + teams)
+    date: str | None = None          # the game's date (YYYY-MM-DD) when the file name has none: with the teams on the bug, finds the game id
     pbp: bool = True                 # fetch the game's official play-by-play from NBA.com when the game is known
     pbp_file: str | None = None      # a play-by-play JSON saved from NBA.com, instead of fetching
     boxscore: bool = True            # also fetch the box score: full names, jersey numbers, who starts each period

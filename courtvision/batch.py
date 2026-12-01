@@ -131,10 +131,11 @@ def date_from_text(text: str) -> Optional[dt.date]:
 
 
 def youtube_titles(folder: Path, files: list[Path], playlist: str = PLAYLIST, timeout: float = 120) -> dict:
-    """{file name: {"title", "youtube_id", "date"}} for videos the downloader named after a title in
-    the playlist ("01_<title as a slug>.mp4"). Needs yt-dlp (pip install yt-dlp) and YouTube; the
-    dates of videos whose title has none come from the downloader's cache (_playlist_dates.json)
-    or the video's description. {} when anything fails."""
+    """{file name: {"title", "youtube_id", "date", "description"}} for videos the downloader named
+    after a title in the playlist ("01_<title as a slug>.mp4"). Needs yt-dlp (pip install yt-dlp)
+    and YouTube. Titles often name players, not teams ("Walk-Off Winner By LBJ"), and many have no
+    date: then the date comes from the downloader's cache (_playlist_dates.json) and the video's
+    description is read (it names the teams, often the date). {} when anything fails."""
     try:
         r = subprocess.run([sys.executable, "-m", "yt_dlp", "--flat-playlist", "-J", playlist],
                            capture_output=True, text=True, timeout=timeout)
@@ -154,18 +155,32 @@ def youtube_titles(folder: Path, files: list[Path], playlist: str = PLAYLIST, ti
         if e is None:
             continue
         title = e["title"]
+        cached = dates.get(e["id"]) or {}
         d = date_from_text(title)
-        if d is None and (dates.get(e["id"]) or {}).get("date"):
-            d = dt.date.fromisoformat(dates[e["id"]]["date"])
-        if d is None:
+        if d is None and cached.get("date"):
+            d = dt.date.fromisoformat(cached["date"])
+        desc = cached.get("description") or ""
+        if (d is None or len(teams_in_order(title)) < 2) and not desc:
             try:
                 m = subprocess.run([sys.executable, "-m", "yt_dlp", "-J", "--skip-download", f"https://youtu.be/{e['id']}"],
                                    capture_output=True, text=True, timeout=timeout)
-                d = date_from_text(json.loads(m.stdout).get("description", "")) if m.returncode == 0 else None
+                desc = json.loads(m.stdout).get("description", "") if m.returncode == 0 else ""
             except Exception:  # noqa: BLE001
-                d = None
-        out[p.name] = {"title": title, "youtube_id": e["id"], "date": d.isoformat() if d else None}
+                desc = ""
+        if d is None and desc:
+            d = date_from_text(desc)
+        out[p.name] = {"title": title, "youtube_id": e["id"], "date": d.isoformat() if d else None,
+                       "description": desc[:2000]}
     return out
+
+
+def game_teams(*texts: str) -> list[str]:
+    """The first two teams named in the first text that names two (title, then description)."""
+    for t in texts:
+        codes = list(dict.fromkeys(teams_in_order(t or "")))
+        if len(codes) >= 2:
+            return codes[:2]
+    return []
 
 
 def scoreboard_reachable(timeout: float = 20) -> bool:
@@ -247,7 +262,8 @@ def prepare(videos: list[Path], out_root: str | Path, n_videos: int = 3, seed: O
         manifest = json.loads((folder / "_games.json").read_text())
     except Exception:  # noqa: BLE001 - written by newer downloaders only
         pass
-    need_yt = youtube and any(v.name not in manifest and v.name not in old and date_from_text(v.stem) is None
+    need_yt = youtube and any(v.name not in manifest and v.name not in old and
+                              (date_from_text(v.stem) is None or len(teams_in_order(v.stem)) < 2)
                               for v in videos)
     yt = youtube_titles(folder, videos) if need_yt else {}
 
@@ -258,15 +274,19 @@ def prepare(videos: list[Path], out_root: str | Path, n_videos: int = 3, seed: O
         src = manifest.get(v.name) or yt.get(v.name) or {}
         title = o.get("title") if not _blank(o.get("title")) else (src.get("title") or v.stem)
         date = o.get("date") if not _blank(o.get("date")) else src.get("date")
+        desc = src.get("description") or ""
         if _blank(date):
-            d = date_from_text(title) or date_from_text(v.stem)
+            d = date_from_text(title) or date_from_text(v.stem) or date_from_text(desc)
             date = d.isoformat() if d else None
-        teams = o.get("teams") if not _blank(o.get("teams")) else " ".join(teams_in_order(title) or teams_in_order(v.stem))
+        teams = o.get("teams") if not _blank(o.get("teams")) else (
+            src.get("teams") or " ".join(game_teams(title, desc, v.stem)))
         g = Game(file=v.name, title=title, date=date, teams=teams, path=v)
+        if _blank(o.get("game_id")) and not _blank(src.get("game_id")):
+            o = {**o, "game_id": src["game_id"], "game_id_source": "_games.json"}
         if not _blank(o.get("game_id")):
             g.game_id = parse_game_id(o["game_id"]) or None
-            looked_up = str(o.get("game_id_source", "")).startswith("NBA scoreboard")
-            g.game_id_source = o["game_id_source"] if looked_up else "games.csv"
+            kept = str(o.get("game_id_source", "")).startswith(("NBA scoreboard", "_games.json"))
+            g.game_id_source = o["game_id_source"] if kept else "games.csv"
             if not g.game_id:
                 g.game_id_source = f"games.csv value {o['game_id']!r} is not an NBA.com game id or address"
         elif lookup_ids and g.date and len(g.teams.split()) >= 2:
@@ -288,7 +308,11 @@ def prepare(videos: list[Path], out_root: str | Path, n_videos: int = 3, seed: O
             g.game_id_source = "fewer than two teams in the title: add the game id in games.csv"
         else:
             g.game_id_source = "not looked up"
-        g.label = o.get("label") if not _blank(o.get("label")) else _label(g)
+        # A name typed into games.csv stays; one made before the date or teams were known is redone.
+        was_auto = _blank(o.get("label")) or o["label"] == _label(Game(
+            file=v.name, title=o.get("title") or "", date=None if _blank(o.get("date")) else o["date"],
+            teams="" if _blank(o.get("teams")) else o["teams"]))
+        g.label = _label(g) if was_auto else o["label"]
         for k in ("status", "excel", "video", "official", "error"):
             if not _blank(o.get(k)):
                 setattr(g, k, o[k])
@@ -297,12 +321,29 @@ def prepare(videos: list[Path], out_root: str | Path, n_videos: int = 3, seed: O
         g.marked_up_video = str(o.get("marked_up_video", "")).strip().lower() in ("true", "1", "yes")
         games.append(g)
 
+    # The playlist has some games twice (an "NBA Classic Game" and a "#NBATogetherLive" upload):
+    # the same date and teams, or the same game id, is one game, run once.
+    first = {}
+    for g in games:
+        if g.status == "duplicate":            # decided again each time, from the current table
+            g.status, g.error = "to do", ""
+        if g.game_id:
+            key = g.game_id
+        elif g.date and len(g.teams.split()) >= 2:
+            key = (g.date, frozenset(g.teams.split()[:2]))
+        else:
+            continue
+        if key in first:
+            g.status, g.error, g.marked_up_video = "duplicate", f"same game as {first[key].file}", False
+        else:
+            first[key] = g
     labels = [g.label for g in games]          # two games can't share a name
     for g in games:
         if labels.count(g.label) > 1:
             g.label = safe_name(f"{g.label} {Path(g.file).stem}")
-    if not any(g.marked_up_video for g in games) and games:
-        picks = random.Random(seed).sample(range(len(games)), min(n_videos, len(games)))
+    real = [i for i, g in enumerate(games) if g.status != "duplicate"]
+    if not any(g.marked_up_video for g in games) and real:
+        picks = random.Random(seed).sample(real, min(n_videos, len(real)))
         for i in picks:
             games[i].marked_up_video = True
     save_table(games, out_root)
@@ -370,6 +411,7 @@ def run_one(g: Game, cfg, out_root: Path, render: bool):
     c = _copy.deepcopy(cfg)
     c.output.write_video = False
     c.game_state.game_id = g.game_id or c.game_state.game_id
+    c.game_state.date = g.date or c.game_state.date      # with the bug's team codes, finds the game id
     data = out_root / "data" / g.label
     t0 = time.time()
     result = pipeline.run(g.path, c, data)
@@ -396,6 +438,9 @@ def run_all(games: list[Game], cfg, out_root: str | Path, min_free_gb: float = 4
     last, last_game = None, None
     ran = 0
     for i, g in enumerate(games):
+        if g.status == "duplicate":
+            print(f"[{i + 1}/{len(games)}] {g.file}: skipped, {g.error}")
+            continue
         if _done(g, out_root):
             print(f"[{i + 1}/{len(games)}] {g.label}: done already")
             continue
