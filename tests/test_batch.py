@@ -72,6 +72,58 @@ def test_prepare_names_games_picks_videos_and_keeps_hand_edits(tmp_path):
     assert again[4].date == "2023-06-12" and [g.marked_up_video for g in again] == picked
 
 
+def test_player_titles_get_teams_from_the_description_and_a_game_downloaded_twice_runs_once(tmp_path, monkeypatch):
+    """Classic Games titles name players ("Lowry & Wade Duel ..."), often with no date: the
+    description names the teams (and the downloader's cache has the date). Two uploads of one game
+    (an NBA Classic Game and a #NBATogetherLive one) are one game: run once, never both."""
+    titles = ["Lowry & Wade Duel In Thrilling ECSF Game 3 | #NBATogetherLive Classic Game",
+              "The Time John Wall Forced Game 7 Against The Celtics | NBA Classic Game",
+              "Wall Forces Game 7 | #NBATogetherLive Classic Game",
+              "Walk-Off Winner By LBJ | #NBATogetherLive Classic Game"]
+    paths = [_video(tmp_path / f"{i + 1:02d}_{batch.slug(t)}.mp4") for i, t in enumerate(titles)]
+    yt = {paths[0].name: {"title": titles[0], "youtube_id": "Y9Qw4vqhXvs", "date": "2016-05-07",
+                          "description": "Kyle Lowry and the Toronto Raptors take on Dwyane Wade and the Miami Heat "
+                                         "in Game 3. The Heat would later face the Hornets."},
+          paths[1].name: {"title": titles[1], "date": "2017-05-12",
+                          "description": "The Boston Celtics visit John Wall and the Washington Wizards."},
+          paths[2].name: {"title": titles[2], "date": "2017-05-12",
+                          "description": "John Wall's Wizards force a Game 7 against the Celtics!"},
+          paths[3].name: {"title": titles[3], "date": "2018-05-05", "description": "LeBron at the buzzer."}}
+    monkeypatch.setattr(batch, "youtube_titles", lambda folder, files: yt)
+    games = batch.prepare(paths, tmp_path / "out", n_videos=3, seed=0, lookup_ids=False)
+    assert [g.label for g in games[:3]] == ["2016-05-07 TOR vs MIA", "2017-05-12 BOS vs WAS",
+                                            "2017-05-12 WAS vs BOS"]
+    assert games[2].status == "duplicate" and games[1].file in games[2].error and not games[2].marked_up_video
+    assert games[3].teams == "" and games[3].date == "2018-05-05"      # the bug's team codes find it later
+    assert sum(g.marked_up_video for g in games) == 3                  # three real games, not the copy
+    ran = []
+
+    def fake(g, cfg, out_root, render):
+        ran.append(g.file)
+        (out_root / f"{g.label}.xlsx").write_text("x")
+        g.excel, g.status = f"{g.label}.xlsx", "done"
+        if render:
+            (out_root / f"{g.label}.mp4").write_text("x")
+            g.video = f"{g.label}.mp4"
+    monkeypatch.setattr(batch, "run_one", fake)
+    batch.run_all(games, None, tmp_path / "out")
+    assert paths[2].name not in ran and len(ran) == 3
+    # A game id in the downloader's list is used as it is.
+    (tmp_path / "_games.json").write_text(json.dumps({paths[3].name: {"title": titles[3], "date": "2018-05-05",
+                                                                      "teams": "TOR CLE", "game_id": "0041700203"}}))
+    games = batch.prepare(paths, tmp_path / "out", n_videos=3, lookup_ids=False)
+    assert games[3].game_id == "0041700203" and games[3].game_id_source == "_games.json"
+    assert games[3].label == "2018-05-05 TOR vs CLE" and games[2].status == "duplicate"
+
+
+def test_bug_team_codes_and_a_given_date_find_the_game(monkeypatch):
+    from courtvision import pbp
+    monkeypatch.setattr(pbp, "games_on", lambda d, timeout=20: [{"game_id": "0041700203", "away": "TOR", "home": "CLE"}]
+                        if d == dt.date(2018, 5, 5) else [])
+    assert pbp.resolve_game_id(None, "03_walk_off_winner_by_lbj", ["TOR", "CLE"], date="2018-05-05")[0] == "0041700203"
+    assert pbp.resolve_game_id(None, "03_walk_off_winner_by_lbj", ["TOR", "CLE"])[0] is None
+
+
 def test_run_all_resumes_and_survives_a_failure(tmp_path, monkeypatch):
     paths = [_video(tmp_path / f"{i:02d}_game.mp4") for i in range(3)]
     out = tmp_path / "out"

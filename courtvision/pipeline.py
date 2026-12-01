@@ -159,7 +159,7 @@ def load_pbp(video: Path, cfg: Config, bug: Optional[dict]) -> Optional[tuple]:
             found = [c for c in (gamestate.parse_team(t) for t in (col if col is not None else [])) if c]
             if found:
                 codes.append(max(set(found), key=found.count))
-    game_id, how = pbp_mod.resolve_game_id(gs.game_id, video.stem, codes)
+    game_id, how = pbp_mod.resolve_game_id(gs.game_id, video.stem, codes, date=gs.date)
     if gs.pbp_file and not game_id:
         game_id = pbp_mod.parse_game_id(Path(gs.pbp_file).name) or "0000000000"
     if not game_id:

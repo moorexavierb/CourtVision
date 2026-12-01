@@ -189,17 +189,22 @@ def find_game_id(date: dt.date, teams: list[str], timeout: float = 20) -> Option
 
 
 def resolve_game_id(setting, video_name: str, bug_teams: Optional[list[str]] = None,
-                    timeout: float = 20) -> tuple[Optional[str], str]:
+                    timeout: float = 20, date=None) -> tuple[Optional[str], str]:
     """(game id, how it was found). In order: the setting (an id or NBA.com game address), an id
-    in the file name, or the date in the file name plus the teams (from the bug or the name)
-    looked up on the NBA's scoreboard."""
+    in the file name, or the date (given, else from the file name) plus the teams (from the bug or
+    the name) looked up on the NBA's scoreboard."""
     gid = parse_game_id(setting)
     if gid:
         return gid, "setting"
     gid = parse_game_id(video_name)
     if gid:
         return gid, "file name"
-    date = date_in_text(video_name)
+    if isinstance(date, str):
+        try:
+            date = dt.date.fromisoformat(date.strip()[:10])
+        except ValueError:
+            date = None
+    date = date or date_in_text(video_name)
     teams = [t for t in (bug_teams or []) if t] or teams_in_text(video_name)
     if date and len(teams) >= 2:
         gid = find_game_id(date, teams[:2], timeout)
