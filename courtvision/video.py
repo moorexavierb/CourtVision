@@ -44,11 +44,20 @@ def iter_frames_at(path: str | Path, wanted) -> Iterator[tuple[int, np.ndarray]]
     if not want:
         return
     last = max(want)
-    for i, frame in enumerate(iter_frames(path)):
-        if i in want:
-            yield i, frame
-        if i >= last:
-            break
+    cap = cv2.VideoCapture(str(path))
+    if not cap.isOpened():
+        raise FileNotFoundError(f"Cannot open video: {path}")
+    try:
+        for i in range(last + 1):
+            if i in want:          # decode and convert only the frames wanted; the rest are just stepped over
+                ok, frame = cap.read()
+                if not ok:
+                    break
+                yield i, frame
+            elif not cap.grab():
+                break
+    finally:
+        cap.release()
 
 
 def read_frames_at(path: str | Path, wanted: list[int]) -> dict[int, np.ndarray]:

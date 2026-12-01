@@ -9,6 +9,7 @@ broadcast video ─► detect players, referees, ball, hoop (every frame)
                 ─► track ids (camera-compensated, restarted at cuts) ─► teams by jersey colour, referees
                 ─► player court positions (relinked, Kalman/RTS-smoothed, 5 a team) ─► ball court position
                 ─► possession changes, shots and makes ─► resample to 10 Hz, speed and acceleration
+score bug (OCR) ─► period, game clock, shot clock, score, timeouts ─► checked against NBA.com play-by-play
                 ─► tracking.parquet, tracking_wide.csv, events.csv
 ```
 
@@ -23,10 +24,44 @@ broadcast video ─► detect players, referees, ball, hoop (every frame)
 | `has_ball` | this player holds the ball |
 | `possession` | team in possession (NBA "team control": changes only when the other team gains control) |
 | `source` | players: `tracked`; ball: `held` (at the holder), `flight` (ground line of a pass or shot), `floor` (loose) |
+| `period` | 1 to 4, 5 = first overtime, 6 = second... |
+| `game_clock_s`, `clock_running` | game clock in seconds left in the period, and whether it is running (live ball) |
+| `shot_clock_s` | shot clock in seconds (empty when it is switched off) |
+| `away_score`, `home_score` | the score |
+| `away_timeouts_left`, `home_timeouts_left` | timeouts left (from the bug's marks, or counted from the play-by-play) |
 
 Speed and acceleration come from a Savitzky-Golay fit of each 10 Hz path, split at gaps, camera
 cuts and relink seams so none of them shows up as a spike. Samples where an object was not seen
 for more than 0.2 s are left out, not guessed.
+
+### Game state: score, quarter, game clock, shot clock, timeouts
+
+Read from the broadcast **score bug**, with no setup: words that stay put while the camera moves
+mark the bug; their content says which is which (`7:45` or `45.3` is the game clock, two
+equal-height numbers side by side or stacked are the scores, a number up to 24 next to the clock
+is the shot clock, `4TH`/`Q4`/`OT` the period, rows of 2 to 7 marks by each team its timeouts).
+Each field is read by OCR ([RapidOCR](https://github.com/RapidAI/RapidOCR), PP-OCR models, CPU,
+offline) only when its picture changes, then decoded as the most likely sequence that obeys the
+rules of a score bug (Viterbi): the game clock is stopped or runs at video speed and shows whole
+seconds above a minute and tenths below ([NBA Rule 5](https://official.nba.com/rule-no-5-scoring-and-timing/)),
+so a run of reads pins it to 0.1 s; scores only go up by 1 to 3; the period only goes up. A
+misread is outvoted by its neighbours; nothing is carried more than 5 s into a stretch where the
+bug is hidden (a replay), except values the bug shows the same on both sides of it.
+
+When the game is known (`game_state.game_id`: an NBA.com game id or game URL; or found from a date
+and the teams in the file name, e.g. `2016-06-19_CLE_GSW.mp4`), the official **play-by-play** is
+fetched from NBA.com (the [live data feed](https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_0041500407.json),
+or NBA Stats `playbyplayv3`) and placed in the video by the game clock. It checks the score read
+from the bug (and fills it where the bug was unreadable), tells which side of the bug is home, adds
+every timeout to `events.csv`, and counts timeouts left under the [2017-18 timeout rules](https://pr.nba.com/nba-rules-changes-2017-18/)
+(seven per game, at most four in the fourth quarter and two after its 3:00 mark, two per
+overtime; a won coach's challenge is not charged). If the bug's score disagrees with the game's
+play-by-play (wrong game id), the play-by-play is not used and `diagnostics.json` says so. The
+baskets also tell which jersey team is home: the team that had the ball just before the bug's
+score went up scored (`game.json`, `jersey_teams`).
+Validated so far on synthetic broadcasts (three bug designs, JPEG down to quality 35, 0.75x to 1.5x
+size): every field right in every sample. Check `scorebug_layout.png` on a real game; if a field
+is missed, give the boxes by hand in `game_state.fields`.
 
 Also written per run:
 
@@ -44,6 +79,11 @@ Also written per run:
   velocity arrows.
 * `teams.jpg`: one crop per player track in rows by team (Team A wears the lighter jersey), then
   the referees, to check the jersey-colour split by eye; unsure tracks have a red frame.
+* `game_state.csv` (the game state per sample, with `game_clock` as shown, `bug_visible`, timeouts
+  used and `game_state_source`: `bug`, `bug+pbp`, `pbp` or `carried`), `game.json` (teams, game
+  id, how well each field was read), `pbp_aligned.csv` (the play-by-play with the video time of
+  each action) and `scorebug_layout.png` (the fields found, to check by eye). Every event also
+  gets the period, game clock and score.
 
 Starting point: [abdullahtarek/basketball_analysis](https://github.com/abdullahtarek/basketball_analysis).
 What CourtVision does beyond it:
@@ -55,6 +95,7 @@ What CourtVision does beyond it:
 | Tracking | ByteTrack on raw boxes | boxes warped into a camera-stable frame, tracker restarted at cuts, broken tracks relinked on the court |
 | Ball on the court | projects the ball box (wrong whenever it is in the air) | holder's spot when held, straight ground line of a pass or shot, floor projection only when loose |
 | Output | annotated video | uniform 10 Hz table plus diagnostics |
+| Game state | none | period, game clock, shot clock, score and timeouts per sample, from the score bug, checked against the official play-by-play |
 | Training data | one Roboflow set, random split | several datasets, split by video with near-duplicates tied across datasets, scored per dataset, leave-one-dataset-out cross-validation |
 
 ## Models and training data
@@ -114,6 +155,9 @@ courtvision/
   track.py        camera-compensated tracking of players and referees
   kinematics.py   speed and acceleration on the 10 Hz paths
   events.py       possession changes, shots and makes
+  scorebug.py     score bug: find its fields, read them by OCR
+  gamestate.py    period, clocks, score, timeouts decoded from the reads (Viterbi over the bug's rules)
+  pbp.py          NBA.com play-by-play: find the game, fetch, place in the video, timeouts left
   teams.py        team by jersey colour (torso colour histograms, floor ignored, vote per track), referees
   positions.py    court positions: project, relink, smooth, speed
   ball.py         ball: image track, holder, court position

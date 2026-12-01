@@ -8,6 +8,8 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from .gamestate import summary_line
+
 
 def frame_table(n: int, calib: list[dict], dets: pd.DataFrame, positions: pd.DataFrame, ball: pd.DataFrame) -> pd.DataFrame:
     """One row per video frame: court mapping, detections and placed players, ball."""
@@ -70,4 +72,5 @@ def report(s: dict) -> str:
          if (t := s.get("teams")) is not None else []) + ([f"events   {e.get('possession_changes', 0)} possession changes, {e.get('shots', 0)} shots reaching the rim, "
           f"{e.get('makes', 0)} made ({e.get('makes_confirmed', 0)} confirmed by the other team's inbound, "
           f"{e.get('replay_suspects', 0)} likely replays); team switches split: {p.get('team_switch_splits', 0)}"]
-         if (e := s.get("events")) is not None else []))
+         if (e := s.get("events")) is not None else [])
+     + ([summary_line(g)] if (g := s.get("game_state")) is not None else []))
