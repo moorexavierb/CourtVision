@@ -13,17 +13,21 @@ run(video)
   camera.estimate_motion     frame-to-frame camera motion, candidate cuts                            cached in pieces
   scorebug.read_video        score bug layout, its fields' text at every 10 Hz sample (OCR)         cached
   pipeline.load_pbp          the game's official play-by-play and box score from NBA.com, when known cached
+  pipeline.load_rosters      rosters with numbers of the two teams on the score bug (rosters.py)    cached
 analyze(...)
+  pipeline.build_game_state  period, clocks, score, timeouts per sample (gamestate.py, pbp.merge)
   camera.track_homographies  image -> court mapping for every frame
   camera.confirm_cuts        keep cuts where the mapping really jumps
   track.track_people         track ids for players and referees
   pipeline.assign_teams      team per track by jersey colour, referees by colour, ID swaps split
-  positions.player_positions court positions per player per frame
+  identity.build             jersey numbers read per track (OCR, cached), which jersey is which
+                             team, teammate ID swaps split (jerseys.py, identity.py)
+  positions.player_positions court positions per player per frame, relinked by position and number
   ball.ball_table            ball image track, holder, court position per frame
   output.tracking_table      the 10 Hz table
-  pipeline.build_game_state  period, clocks, score, timeouts per sample (gamestate.py, pbp.merge)
   pipeline.join_pbp          each official action's moment in the video, matched to the tracked
                              events; names, lineups, official possession per sample (pbp_join.py)
+  identity.finish            number and name per player id, merged with the play-by-play's names
   diagnostics                one number per stage, plus a per-frame table
 ```
 
@@ -131,7 +135,48 @@ every sampled frame, which it flags as unsure.
 
 Before that, `teams.split_team_switches` cuts a track in two where its jersey colour changes team
 (an ID swap when two opponents cross), at the frame its box overlaps another most, so relinking
-can give each half to the right player. Swaps between teammates are not caught by colour.
+can give each half to the right player. Swaps between teammates are not caught by colour; the
+jersey numbers catch them (below).
+
+## Jersey numbers (`jerseys.py`, `rosters.py`, `identity.py`)
+
+* **Reading.** Each player track is sampled every `identity.every_s` (boxes of at least
+  `min_height_px`, covered under `max_occlusion`, capped per track and per video). The upper half
+  of the box is searched with RapidOCR (PP-OCR text detector and recogniser, ONNX on the CPU, or
+  the GPU when onnxruntime has CUDA) at two heights (`scales`), with lower detection thresholds
+  than the defaults. A read counts when the text is 0-99 or 00, scores at least `min_score`, and
+  its box is number-sized (at most 60% of the crop's height and 70% of its width): on the 1080p
+  lebron_block clip the general-purpose models also "read" digits in arms, shorts and blur, always
+  as a box covering the whole crop. Reads are cached per crop (frame and box) and saved as they
+  come.
+* **Evidence.** A read r with score s of a player wearing n: P(r | n) = q M(r, n) + (1 - q) / 101
+  with q = 0.9 s, M = 1 for r = n (1 - `partial` for a two-digit n) and `partial` / 2 when r is
+  one of n's digits. Reads within `view_gap_s` are one view (their mean log-likelihood); views add.
+  The prior is the team's roster (`off_roster` for other numbers), narrowed by the play-by-play's
+  lineups (`on_court_share` on the five on the court); without a roster every number is alike.
+  A number is decided at posterior `min_posterior`: with a roster, one clear view; without, two
+  (three for a one-digit number, which could also be 17 or 70).
+* **Rosters.** The teams are the score bug's team codes. Numbers from the game's box score
+  (`jerseyNum`, only when its teams are the bug's), else `roster_csv`, else NBA.com's
+  `commonteamroster` for the season (numbers at its end). The jersey team (0, 1) to NBA team: the
+  numbers read on each jersey against both rosters, both ways round (log-likelihood ratio at
+  least 3), else the bug's baskets and matched made shots.
+* **One player or two.** Two tracks are compared by the log-likelihood ratio of one player (one
+  number: sum pa pb / prior) against two teammates (two different numbers: (1 - sum pa pb) /
+  (1 - sum prior^2)), from their posteriors pa, pb. Court relinking skips candidate links below
+  -`refuse_llr`; relinked chains are cut before a track below -`refuse_llr` against the chain so
+  far; then one team's pieces are joined agglomeratively, best pair first, while the pooled reads
+  stay at `link_llr` or more and the two are on screen together for at most `max_overlap_s`. A
+  track whose reads before and after some view are below -`split_llr` is split there, at the
+  frame its box overlaps a teammate's most (a swap between teammates).
+* **Names.** Each player id's number, decided on all its tracks' reads, is looked up on its team's
+  roster; two ids of one team with one number at once are `contested` and not named. The
+  play-by-play's votes (pbp_join) name the ids the numbers leave unnamed; `player_names.csv`
+  shows both and whether they agree.
+
+Cost: two OCR passes of about 30 and 60 ms per crop on 4 CPU cores (about twice that on Colab's
+two). A 30 s clip has about 1,000 crops; a full game is capped at `max_crops` (15,000, about an
+hour on Colab), spread over its tracks.
 
 ## Court mapping, last step (`camera.stabilize_homographies`)
 
