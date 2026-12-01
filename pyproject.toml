@@ -27,6 +27,9 @@ models = [
     "ultralytics>=8.3",
     "supervision>=0.25,<0.31",  # ByteTrack is removed from supervision in 0.31
     "torch>=2.2",
+    # Score bug OCR (PP-OCR models in ONNX, bundled with the package; runs on the CPU, offline)
+    "rapidocr>=3.10,<4",
+    "onnxruntime>=1.17",
 ]
 # TrackEval (HOTA) is installed by notebook 01 with `pip install --no-deps trackeval`: its metadata pins
 # numpy and opencv-python versions that would replace Colab's. Without it, evaluate.py falls back to MOTA/IDF1.

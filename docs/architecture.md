@@ -11,6 +11,8 @@ run(video)
   detect.detect_objects      boxes: frame, role (player, referee, ball, hoop), x1 y1 x2 y2, conf   cached
   detect.detect_keypoints    (frames, 18, 3) court landmarks                                         cached
   camera.estimate_motion     frame-to-frame camera motion, candidate cuts                            cached
+  scorebug.read_video        score bug layout, its fields' text at every 10 Hz sample (OCR)         cached
+  pipeline.load_pbp          the game's official play-by-play from NBA.com, when the game is known   cached
 analyze(...)
   camera.track_homographies  image -> court mapping for every frame
   camera.confirm_cuts        keep cuts where the mapping really jumps
@@ -19,6 +21,7 @@ analyze(...)
   positions.player_positions court positions per player per frame
   ball.ball_table            ball image track, holder, court position per frame
   output.tracking_table      the 10 Hz table
+  pipeline.build_game_state  period, clocks, score, timeouts per sample (gamestate.py, pbp.merge)
   diagnostics                one number per stage, plus a per-frame table
 ```
 
@@ -166,6 +169,65 @@ the ball seen in the net. Makes are confirmed by the other team gaining control 
 `events.confirm_window_s`, and a second make by the same team across a cut with no opposing
 control in between is flagged as a likely replay. Points from the release spot against the
 three-point arc and corner strip.
+
+## Game state (`scorebug.py`, `gamestate.py`, `pbp.py`)
+
+**Finding the bug.** RapidOCR (PP-OCR detection and recognition, ONNX on the CPU) runs on
+`game_state.layout_frames` frames spread over the video. Words found at the same place in many
+frames (box overlap 0.4) are the graphics, since the camera moves everything else. Each recurring
+word is classified by what it says (`7:45` clock, `45.3` tenths, a number, a period like `4TH` or
+`2OT`, a team code) and the fields are assigned by role: the game clock is the most frequent clock
+reading; the scores are the best pair of equal-glyph-height numbers aligned side by side or
+stacked (side a is the left or top one, the away team in US broadcasts unless
+`game_state.home_first`); the shot clock is a number up to 24 near the game clock; each team code
+is the nearest one to its score. Word boxes are shrunk to the rows of their glyphs (a detected box
+spans its whole line). The median of the bug region over the frames that show it is its usual
+look; its pixels that never change tell later whether the bug is on screen (a replay hides it).
+Timeout marks: in the brightest (or darkest) value each pixel takes over the frames, rows of 2 to
+7 equal, solid, evenly spaced shapes beside each team, outside the text, on both sides with the
+same size; a mark is lit when it stands out from the bug's background by more than halfway
+between its lit and unlit contrast. `scorebug_layout.png` shows what was found;
+`game_state.fields` takes boxes by hand instead.
+
+**Reading.** At every 10 Hz sample, each field's crop is compared with the one last read
+(contrast-normalised grey, 3x3 mean, largest difference over 0.3: one changed digit is over 0.5,
+JPEG noise under 0.02); only changed crops go to OCR, and a cache of binarised crops catches
+values seen before. A game of 2.5 hours (90,000 samples) needs some tens of thousands of OCR
+calls, not hundreds of thousands.
+
+**Decoding** (`gamestate.py`): each field is the minimum-cost sequence of states (Viterbi; the
+cost of disagreeing with a read, of a start or stop, of a jump) over its rules. Game clock: 7,201
+values × stopped/running, one tick per 0.1 s when running, jumps only to the start of a period
+(12:00, 5:00 in overtime) or at a video edit; reads above a minute are a one-second interval
+(the display truncates), so a running clock is pinned to 0.1 s where its display changes. Shot
+clock: 0 to 24.0 s or off, ticking only while the game clock runs, resets to 24 or 14. Score:
+up 1 to 3 at a time, a correction down costs more. Period: up by one. Timeouts left: down by one,
+back up only rarely (a won challenge). The Viterbi pass keeps only one cost vector per 1,000
+samples and recomputes chunks on the way back, so memory does not grow with the game's length.
+Reported values: within `max_carry_s` after a consistent read; across a whole gap only when the
+reads on both sides agree (the same score; a clock stopped, or running, the whole time). Where the
+clock stopped or started inside a gap, the video is decoded in pieces split there, so the clock
+before the gap follows its own reads.
+
+**Play-by-play** (`pbp.py`): the game id comes from `game_state.game_id` (an id or an NBA.com
+game URL), an id in the file name, or a date and two teams in the file name (or the bug's team
+codes), looked up in the NBA Stats scoreboard (`GAMECODE` "20160619/CLEGSW"), or the NBA.com
+schedule. Sources, tried in order and cached as `pbp_<id>.json` in `output.cache_dir`: the NBA.com
+live data feed (`cdn.nba.com/static/json/liveData/playbyplay/playbyplay_<id>.json`) and NBA Stats
+`playbyplayv3` (stats.nba.com; blocks many cloud servers, so `game_state.pbp_file` takes a saved
+JSON of either). Both are normalised into one table; home and away follow from which score rose
+when a team scored. Each action is placed at the first run of samples where the decoded clock
+shows its period and time at display resolution (an action at 58.0 during a stoppage spans the
+stoppage). The bug's score is compared with the play-by-play's within ±3 s of game time (the bug
+updates a moment after a basket; free throws share a clock time): agreeing samples keep the bug's
+exact timing, the others take the play-by-play's. If the bug's sides agree better swapped, the bug
+lists home first; under 50% agreement over 20 samples, the play-by-play is from another game and
+is dropped with a warning. Timeouts left are counted from the 2017-18 season on with the rules
+of that season (NBA Rule 5 Section VI and the 2017-18 rule changes): seven per team per game, at
+most four in the fourth period and two after its 3:00 mark, two per overtime; official timeouts
+and a coach's challenge that overturns the call are not charged. Earlier seasons had other rules
+(20-second timeouts, more per half), so for them only timeouts used are counted and timeouts left
+come from the bug.
 
 ## Diagnostics (`diagnostics.py`)
 

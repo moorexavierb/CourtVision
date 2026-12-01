@@ -67,6 +67,16 @@ events:
   max_shot_flight_s: 3.5 # longer from release to rim: not one shot by the last holder
   confirm_window_s: 12.0 # a make is confirmed when the other team gains control within this
 
+game_state:             # score bug and official play-by-play (courtvision/scorebug.py, gamestate.py, pbp.py)
+  enabled: true          # read the broadcast score bug: score, period, game clock, shot clock, timeout marks
+  layout_frames: 40      # frames spread over the video searched for the bug
+  fields: {}             # by hand if it is not found: {game_clock: [x1, y1, x2, y2], ...} as fractions of the frame
+  home_first: false      # US broadcasts list the away team first (left or top)
+  max_carry_s: 5.0       # bug off screen or unreadable: the last reading is carried this long (whole gaps only when both sides agree)
+  game_id: null          # NBA.com game id or address (https://www.nba.com/game/cle-vs-gsw-0041500407); null: from the file name
+  pbp: true              # fetch the official play-by-play from NBA.com when the game is known
+  pbp_file: null         # or a play-by-play JSON saved from NBA.com
+
 output:
   dir: output
   cache_dir: stubs       # model passes are cached here per video; null disables

@@ -87,6 +87,21 @@ class Events:
 
 
 @dataclass
+class GameState:
+    """The broadcast score bug and the official play-by-play (scorebug.py, gamestate.py, pbp.py)."""
+    enabled: bool = True             # read the score bug (needs rapidocr; skipped with a warning if missing)
+    layout_frames: int = 40          # frames spread over the video searched for the bug
+    # The bug's fields by hand, if it is not found (or found wrongly): field -> [x1, y1, x2, y2] as
+    # fractions of the frame. Fields: game_clock, shot_clock, period, score_a, score_b, team_a, team_b.
+    fields: dict[str, list[float]] = field(default_factory=dict)
+    home_first: bool = False         # US broadcasts list the away team first (left or top); True if this one doesn't
+    max_carry_s: float = 5.0         # bug off screen or unreadable: the last reading is carried this long
+    game_id: str | None = None       # NBA.com game id or game address; None: from the file name (id, or date + teams)
+    pbp: bool = True                 # fetch the game's official play-by-play from NBA.com when the game is known
+    pbp_file: str | None = None      # a play-by-play JSON saved from NBA.com, instead of fetching
+
+
+@dataclass
 class Output:
     dir: str = "output"
     cache_dir: str | None = "stubs"  # model passes are cached here per video; None disables
@@ -104,6 +119,7 @@ class Config:
     teams: Teams = field(default_factory=Teams)
     ball: Ball = field(default_factory=Ball)
     events: Events = field(default_factory=Events)
+    game_state: GameState = field(default_factory=GameState)
     output: Output = field(default_factory=Output)
 
     @classmethod

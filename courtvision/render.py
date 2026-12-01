@@ -1,6 +1,7 @@
 """Annotated video for checking the tracking by eye: boxes with ids and team colours, each
 player's speed and acceleration under their feet, the ball and its speed, a possession banner,
-flashes for possession changes and shots, and a top-down minimap with velocity arrows.
+flashes for possession changes, shots and timeouts, the game state read from the score bug (top
+right), and a top-down minimap with velocity arrows.
 
 Speeds and accelerations are the 10 Hz dataset's own values (the nearest sample), so what the
 video shows is exactly what tracking.parquet holds. A speed above MAX_SPEED_MPS (the clip checks'
@@ -42,6 +43,26 @@ def kin_text(speed, accel) -> str:
     return f"{speed:.1f}m/s{a}"
 
 
+def game_text(r, teams: dict) -> str:
+    """ "Q4 1:05 (running)  shot 14  LAL 88 - 91 BOS  TO 3-4" from one game_state row."""
+    has = lambda v: v is not None and not (isinstance(v, float) and np.isnan(v)) and v is not pd.NA
+    parts = []
+    if has(r.period):
+        p = int(r.period)
+        parts.append(f"Q{p}" if p <= 4 else f"OT{p - 4}")
+    if has(r.game_clock):
+        running = r.clock_running
+        stopped = running is not None and running is not pd.NA and not bool(running)
+        parts.append(str(r.game_clock) + (" stopped" if stopped else ""))
+    if has(r.shot_clock_s):
+        parts.append(f"shot {r.shot_clock_s:.0f}" if r.shot_clock_s >= 5 else f"shot {r.shot_clock_s:.1f}")
+    if has(r.away_score) and has(r.home_score):
+        parts.append(f"{teams.get('away', 'AWAY')} {int(r.away_score)} - {int(r.home_score)} {teams.get('home', 'HOME')}")
+    if has(r.away_timeouts_left) and has(r.home_timeouts_left):
+        parts.append(f"TO {int(r.away_timeouts_left)}-{int(r.home_timeouts_left)}")
+    return "  ".join(parts)
+
+
 def draw_court(court: CourtSpec, px_per_m: float = 12.0, pad: int = 10) -> np.ndarray:
     W, H = int(court.length * px_per_m) + 2 * pad, int(court.width * px_per_m) + 2 * pad
     img = np.full((H, W, 3), (60, 110, 160), np.uint8)
@@ -79,7 +100,8 @@ def minimap(court: CourtSpec, players: pd.DataFrame, ball_xy, colors, px_per_m: 
 def render_video(video, out_path, tracks: pd.DataFrame, remap: dict, team_of: dict, positions: pd.DataFrame,
                  ball: pd.DataFrame, court: CourtSpec, colors, fps: float, tracking: pd.DataFrame | None = None,
                  hz: float = 10.0, events: pd.DataFrame | None = None, possession=None,
-                 team_names=("Team A", "Team B")) -> None:
+                 team_names=("Team A", "Team B"), game=None) -> None:
+    """game: gamestate.GameState; its period, clocks, score and timeouts are shown top right."""
     by_frame = {f: g for f, g in tracks.groupby("frame")}
     pos_by_frame = {f: g for f, g in positions.groupby("frame")}
     kin, vel_at = {}, {}   # (sample, id) -> (speed, accel, vx, vy); sample -> {player id: (vx, vy)}
@@ -93,6 +115,10 @@ def render_video(video, out_path, tracks: pd.DataFrame, remap: dict, team_of: di
     tcol = lambda t: colors[int(t)] if t in (0, 1) else (200, 200, 200)
     if events is not None:
         for e in events.itertuples():
+            if e.event == "timeout":
+                text = f"TIMEOUT {e.cause.upper()}" if isinstance(e.cause, str) and e.cause != "official" else "OFFICIAL TIMEOUT"
+                flashes.append((int(e.frame), int(e.frame + FLASH_S * fps), text, (200, 200, 200)))
+                continue
             if e.event == "possession_change":
                 text = f"POSSESSION -> {tname(e.team)} ({str(e.cause).replace('_', ' ')})"
             elif e.event == "offensive_rebound":
@@ -145,6 +171,11 @@ def render_video(video, out_path, tracks: pd.DataFrame, remap: dict, team_of: di
                 label(frame, text, (frame.shape[1] // 2 - 200, y), col, 0.9, 2, accent=col)
                 y += 36
         cv2.putText(frame, top, (10, 25), FONT, 0.7, (255, 255, 255), 2)
+        if game is not None and 0 <= s < len(game.table):
+            text = game_text(game.table.iloc[s], game.teams)
+            if text:
+                (tw, _), _ = cv2.getTextSize(text, FONT, 0.6, 2)
+                label(frame, text, (frame.shape[1] - tw - 20, 25), (255, 255, 255), 0.6, 2)
         writer.write(frame)
     if writer is not None:
         writer.release()

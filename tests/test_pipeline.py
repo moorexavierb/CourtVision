@@ -126,3 +126,46 @@ def test_synthetic_play(tmp_path, broadcast_cam):
     for name in ["tracking.csv", "tracking_wide.csv", "events.csv", "events.parquet", "players_per_frame.parquet", "ball_per_frame.parquet", "frames.csv",
                  "diagnostics.json", "teams.jpg", "play_tracked.mp4"]:
         assert (tmp_path / "out" / name).exists(), name
+
+
+def test_game_state_in_the_dataset(tmp_path, broadcast_cam):
+    """The same play with a score bug read at every sample and the game's play-by-play: the clip
+    starts at 59.0 in Q4, the clock stops at 58.0 after one second and GSW calls a timeout."""
+    from bug_scene import bug_reads, pbp_json
+    from courtvision import gamestate, pbp
+    from courtvision.diagnostics import report
+
+    P, *_, size = broadcast_cam
+    dets, kps = scene(P)
+    motion = [None] + [np.eye(3)] * (N - 1)
+    cfg = Config.load(None, output={"cache_dir": None, "write_video": False})
+    bug = {"layout": None, "reads": bug_reads(30, t0=7.0), "note": ""}
+    play = ("0041700407", pbp.normalize(pbp_json("v3")), "NBA Stats playbyplayv3")
+    r = analyze(dets, kps, motion, [], FPS, size, cfg, team_frames=frames_for(dets, size), bug=bug, pbp_info=play)
+
+    t = r.tracking
+    assert set(gamestate.DATASET_COLUMNS) <= set(t.columns) and t.period.eq(4).all()
+    at = lambda s: t[t["sample"] == s].iloc[0]
+    assert at(0).game_clock_s == 59.0 and at(0).clock_running and at(20).game_clock_s == 58.0 and not at(20).clock_running
+    assert (at(0).away_score, at(0).home_score) == (90, 91)
+    # timeouts left from the play-by-play (2017-18 rules: two at most under 3:00 of Q4), GSW uses one
+    assert (at(0).away_timeouts_left, at(0).home_timeouts_left, at(20).home_timeouts_left) == (2, 2, 1)
+    assert set(r.game.table.game_state_source) == {"bug+pbp"}       # the bug, checked against the play-by-play
+    to = r.events[r.events.event == "timeout"]
+    assert to.frame.tolist() == [30, 30] and to.cause.tolist() == ["GSW", "official"]
+    assert (to.game_clock == "58.0").all() and (to.period == 4).all()
+    w = r.wide
+    i = list(w.columns).index("event")
+    assert list(w.columns[i + 1:i + 1 + len(gamestate.DATASET_COLUMNS)]) == gamestate.DATASET_COLUMNS
+    g = r.diagnostics["game_state"]
+    assert g["pbp"]["score_agreement"] == 1.0 and g["teams"] == {"away": "CLE", "home": "GSW"}
+    assert "play-by-play of game 0041700407" in report(r.diagnostics)
+
+    video = tmp_path / "play.mp4"
+    save_video((np.zeros((size[1], size[0], 3), np.uint8) for _ in range(N)), video, FPS)
+    write(r, video, tmp_path / "out", cfg)
+    out = tmp_path / "out"
+    assert len(pd.read_csv(out / "game_state.csv")) == 30 and (out / "game.json").exists()
+    assert (out / "pbp_aligned.csv").exists() and "timeout" in set(pd.read_csv(out / "events.csv").event)
+    wide = pd.read_csv(out / "tracking_wide.csv")
+    assert wide.game_clock_s.iloc[0] == 59.0 and wide.home_timeouts_left.iloc[-1] == 1
