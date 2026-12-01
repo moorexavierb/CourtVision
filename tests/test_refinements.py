@@ -233,6 +233,25 @@ def test_wide_table_has_one_row_per_sample():
                         "points": 3, "replay_suspect": False}])
     w = wide_table(t, 25, HZ, FPS, events=ev, possession=np.zeros(80, int))
     assert len(w) == 25 and w["sample"].tolist() == list(range(25))
-    assert {"p7_x_m", "p7_speed_mps", "p7_accel_mps2", "p3_x_m", "ball_x_m", "possession_team", "event"} <= set(w.columns)
-    assert w.p3_x_m.iloc[:5].isna().all() and w.p3_x_m.iloc[5:20].notna().all() and w.p7_x_m.iloc[20:].isna().all()
+    assert {"a1_id", "a1_x_m", "a1_speed_mps", "a1_accel_mps2", "a1_has_ball", "a2_x_m", "b5_x_m", "ball_x_m",
+            "possession_team", "event"} <= set(w.columns)
+    assert not any(c.startswith("u") for c in w.columns)          # every player has a team
+    assert (w.a1_id.iloc[:20] == 7).all() and w.a1_x_m.iloc[20:].isna().all() and w.a1_id.iloc[20:].isna().all()
+    assert w.a2_x_m.iloc[:5].isna().all() and (w.a2_id.iloc[5:20] == 3).all() and w.a2_x_m.iloc[5:20].notna().all()
+    assert w.b1_x_m.isna().all()
     assert w.event.iloc[11] == "made_shot 3pt" and w.event.notna().sum() == 1
+
+
+def test_wide_slots_follow_players_and_stay_fixed_width():
+    # Team 0: id 1 the whole time, id 2 leaves at sample 4 and id 5 arrives at sample 6, taking the
+    # slot id 2 freed; team 1: id 9; one player without a team.
+    rows = []
+    for s in range(10):
+        on = [(1, 0), (9, 1)] + ([(2, 0)] if s < 4 else []) + ([(5, 0)] if s >= 6 else []) + ([(4, -1)] if s == 3 else [])
+        rows += [{"sample": s, "object": "player", "id": i, "team": t, "x_m": float(i), "y_m": 1.0, "speed_mps": 1.0,
+                  "accel_mps2": 0.0, "has_ball": i == 1} for i, t in on]
+    w = wide_table(pd.DataFrame(rows), 10, HZ, FPS)
+    assert w.a1_id.tolist() == [1] * 10 and w.b1_id.tolist() == [9] * 10 and w.a1_has_ball.all()
+    assert w.a2_id.tolist()[:4] == [2] * 4 and w.a2_id.iloc[4:6].isna().all() and w.a2_id.tolist()[6:] == [5] * 4
+    assert w.u1_id.iloc[3] == 4 and w.u1_id.notna().sum() == 1
+    assert len([c for c in w.columns if c.endswith("_id")]) == 11     # 5 + 5 + 1 slots, however many ids

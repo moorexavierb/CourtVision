@@ -16,9 +16,13 @@ Speed and acceleration (kinematics.py) come from a Savitzky-Golay fit of the 10 
 gaps, camera cuts and relink seams so none of those shows up as a spike. accel_mps2 is the rate of
 change of speed (negative = slowing down); accel_total_mps2 also counts changes of direction.
 
-tracking_wide.csv (``wide_table``) is the same data pivoted to one row per 10 Hz sample, with a
-block of columns per player id (p<id>_team, _x_m, _y_m, _speed_mps, _accel_mps2, _has_ball) and
-for the ball (ball_x_m, ...). A cell is empty when that object was not placed in that sample.
+tracking_wide.csv (``wide_table``) is the same data with one row per 10 Hz sample and a fixed set
+of columns: ten player slots, a1..a5 for Team A (team 0) and b1..b5 for Team B (team 1), each
+with _id, _x_m, _y_m, _speed_mps, _accel_mps2, _has_ball, then the ball (ball_x_m, ...). A player
+keeps his slot for as long as he is seen; a new id takes the lowest free slot of his team. (A
+block of columns per player id does not scale: a full game has thousands of ids, since the
+tracker restarts at every camera cut.) Players without a team get u1, u2... slots, only if there
+are any. A cell is empty when the slot is empty in that sample.
 """
 from __future__ import annotations
 
@@ -32,6 +36,7 @@ from .kinematics import add_kinematics
 COLUMNS = ["sample", "time_s", "frame", "object", "id", "team", "x_m", "y_m", "vx_mps", "vy_mps", "speed_mps",
            "accel_mps2", "accel_total_mps2", "has_ball", "possession", "source"]
 WIDE_FIELDS = ["x_m", "y_m", "speed_mps", "accel_mps2", "has_ball"]
+SLOT_PREFIX = {0: "a", 1: "b", -1: "u"}
 
 
 def resample(frames: np.ndarray, values: np.ndarray, fps: float, times: np.ndarray, max_gap_s: float = 0.2) -> np.ndarray:
@@ -88,11 +93,12 @@ def tracking_table(positions: pd.DataFrame, ball: pd.DataFrame, n_frames: int, f
 
 
 def wide_table(table: pd.DataFrame, n_samples: Optional[int] = None, hz: float = 10.0, fps: float = 30.0,
-               events: Optional[pd.DataFrame] = None, possession: Optional[np.ndarray] = None) -> pd.DataFrame:
+               events: Optional[pd.DataFrame] = None, possession: Optional[np.ndarray] = None,
+               per_team: int = 5) -> pd.DataFrame:
     """One row per 10 Hz sample: sample, time_s, frame, possession_team, event (what happened since
-    the previous sample, e.g. "made_shot 3pt; possession_change made_shot"), then p<id>_<field>
-    per player id (ordered by team, then id) and ball_<field>. Every sample up to n_samples gets a
-    row, even an empty one."""
+    the previous sample, e.g. "made_shot 3pt; possession_change made_shot"), then the player slots
+    a1..a5 (team 0) and b1..b5 (team 1) with <slot>_id and <slot>_<field> (see the module
+    docstring), and ball_<field>. Every sample up to n_samples gets a row, even an empty one."""
     if n_samples is None:
         n_samples = int(table["sample"].max()) + 1 if len(table) else 0
     idx = pd.RangeIndex(n_samples, name="sample")
@@ -110,20 +116,75 @@ def wide_table(table: pd.DataFrame, n_samples: Optional[int] = None, hz: float =
         for s, ls in labels.items():
             if s in out.index:
                 out.at[s, "event"] = "; ".join(ls)
-    blocks = []
-    players = table[table.object == "player"]
-    order = players.groupby("id").team.first().reset_index().sort_values(["team", "id"], na_position="last").id
-    for pid in order:
-        g = players[players.id == pid].set_index("sample")
-        b = g[WIDE_FIELDS].reindex(idx)
-        b.insert(0, "team", g.team.reindex(idx))
-        blocks.append(b.add_prefix(f"p{int(pid)}_"))
-    ball = table[table.object == "ball"].set_index("sample")
+    cols = {}
+    players = table[(table.object == "player") & (table["sample"] < n_samples)]
+    if len(players):
+        team = pd.to_numeric(players.team, errors="coerce").fillna(-1).astype(int).to_numpy()
+        team = np.where(np.isin(team, (0, 1)), team, -1)
+        smp, pid = players["sample"].to_numpy(int), players.id.to_numpy(int)
+        slot = assign_slots(smp, team, pid, per_team)
+        groups = [0, 1] + ([-1] if (team == -1).any() else [])
+        for g in groups:
+            n_slots = per_team if g in (0, 1) else max(int(slot[team == -1].max()) + 1, 1)
+            for k in range(n_slots):
+                m = (team == g) & (slot == k)
+                rows = smp[m]
+                name = f"{SLOT_PREFIX[g]}{k + 1}_"
+                ids = pd.array([pd.NA] * n_samples, dtype="Int64")
+                ids[rows] = pid[m]
+                cols[name + "id"] = ids
+                for fld in WIDE_FIELDS:
+                    if fld == "has_ball":
+                        v = pd.array([pd.NA] * n_samples, dtype="boolean")
+                        v[rows] = players.has_ball.to_numpy(bool)[m]
+                    else:
+                        v = np.full(n_samples, np.nan)
+                        v[rows] = players[fld].to_numpy(float)[m]
+                    cols[name + fld] = v
+    ball = table[(table.object == "ball") & (table["sample"] < n_samples)].drop_duplicates("sample")
     if len(ball):
-        blocks.append(ball[["x_m", "y_m", "speed_mps", "accel_mps2", "source"]].reindex(idx).add_prefix("ball_"))
-    if blocks:
-        out = pd.concat([out] + blocks, axis=1)
+        b = ball.set_index("sample")
+        for fld in ["x_m", "y_m", "speed_mps", "accel_mps2", "source"]:
+            cols["ball_" + fld] = b[fld].reindex(idx).to_numpy()
+    if cols:
+        out = pd.concat([out, pd.DataFrame(cols, index=idx)], axis=1)
     return out.reset_index()
+
+
+def assign_slots(sample: np.ndarray, team: np.ndarray, pid: np.ndarray, per_team: int = 5) -> np.ndarray:
+    """Slot (0..per_team-1) of each player row: a player keeps his slot while he is seen in
+    consecutive samples; a new one takes the lowest free slot of his team, lowest id first. Rows
+    beyond per_team in a team (should not happen: positions.basketball_limits keeps five) get -1,
+    and players without a team (team -1) are numbered without a limit."""
+    out = np.full(len(sample), -1)
+    order = np.lexsort((pid, team, sample))
+    s_sorted = sample[order]
+    bounds = np.flatnonzero(np.diff(s_sorted)) + 1
+    held: dict[int, dict[int, int]] = {}            # team -> {player id: slot} in the previous sample
+    prev_s = None
+    for idx in np.split(order, bounds) if len(order) else []:
+        s = int(sample[idx[0]])
+        if prev_s is not None and s != prev_s + 1:
+            held = {}                                # a sample with nobody in between: slots free up
+        now: dict[int, dict[int, int]] = {}
+        for g in np.unique(team[idx]):
+            rows = idx[team[idx] == g]
+            before = held.get(int(g), {})
+            mine = {int(pid[r]): before[int(pid[r])] for r in rows if int(pid[r]) in before}
+            used = set(mine.values())
+            limit = per_team if g in (0, 1) else 10 ** 6
+            free = (k for k in range(limit) if k not in used)
+            for r in rows:
+                p = int(pid[r])
+                if p not in mine:
+                    k = next(free, None)
+                    if k is None:
+                        continue
+                    mine[p] = k
+                out[r] = mine[p]
+            now[int(g)] = mine
+        held, prev_s = now, s
+    return out
 
 
 def event_label(e) -> str:

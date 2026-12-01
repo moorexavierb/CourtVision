@@ -21,9 +21,17 @@ class Detection:
     conf: float = 0.25           # players and referees
     ball_conf: float = 0.10      # the ball is small and blurred, so it gets a lower bar
     batch_size: int = 16
+    half: bool = True            # half-precision inference on a GPU (about twice as fast on a T4; no effect on CPU)
     # Model class names for each role, so a model with other names only needs a config change.
     class_names: dict[str, list[str]] = field(default_factory=lambda: {
         "player": ["Player"], "referee": ["Ref", "Referee"], "ball": ["Ball"], "hoop": ["Hoop"]})
+
+
+@dataclass
+class Video:
+    max_fps: float = 30.0            # faster videos (59.94 fps broadcasts) are processed at every 2nd frame (0: every frame)
+    chunk_s: float = 600.0           # model passes over a long video are saved every this many seconds of video,
+                                     # so a disconnect loses at most one piece (0: one piece)
 
 
 @dataclass
@@ -113,6 +121,7 @@ class Output:
 @dataclass
 class Config:
     models: Models = field(default_factory=Models)
+    video: Video = field(default_factory=Video)
     detection: Detection = field(default_factory=Detection)
     court: Court = field(default_factory=Court)
     tracking: Tracking = field(default_factory=Tracking)

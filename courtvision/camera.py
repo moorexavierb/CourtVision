@@ -36,17 +36,24 @@ GRID = (16, 9)  # feature grid: cells across, down
 # --------------------------------------------------------------------------- camera motion
 
 def estimate_motion(frames: Iterable[np.ndarray], boxes: Optional[list[list]] = None, width: int = 640,
-                    cut_hist_corr: float = 0.6, total: Optional[int] = None
+                    cut_hist_corr: float = 0.6, total: Optional[int] = None, state: Optional[dict] = None
                     ) -> tuple[list[Optional[np.ndarray]], list[int]]:
     """(motion, cuts). motion[t] maps frame t-1 pixels to frame t pixels, or is None when it could
     not be trusted (first frame, cut, too few features). cuts lists frames that start a new shot.
-    boxes[t] are the player/referee boxes of frame t, masked out because they move on their own."""
+    boxes[t] are the player/referee boxes of frame t, masked out because they move on their own.
+
+    state: a dict carried from one call to the next when a long video is done in pieces
+    (consecutive frames): the last frame, the screen-graphics statistics and the frame number
+    reached, so the pieces give exactly what one pass would. Frame numbers in boxes and cuts are
+    the video's; motion holds this piece's frames only."""
     motion: list[Optional[np.ndarray]] = []
     cuts: list[int] = []
-    prev = prev_hist = None
-    static_hits = np.zeros(GRID[::-1])
-    static_obs = np.zeros(GRID[::-1])
-    for t, frame in enumerate(tqdm(frames, total=total, desc="camera motion")):
+    st = state if state is not None else {}
+    prev, prev_hist, t0 = st.get("prev"), st.get("prev_hist"), int(st.get("t", 0))
+    static_hits = st.get("static_hits", np.zeros(GRID[::-1]))
+    static_obs = st.get("static_obs", np.zeros(GRID[::-1]))
+    t = t0 - 1
+    for t, frame in enumerate(tqdm(frames, total=total, desc="camera motion"), start=t0):
         h, w = frame.shape[:2]
         s = width / w
         gray = cv2.cvtColor(cv2.resize(frame, (width, int(round(h * s)))), cv2.COLOR_BGR2GRAY)
@@ -65,6 +72,7 @@ def estimate_motion(frames: Iterable[np.ndarray], boxes: Optional[list[list]] = 
                     M /= M[2, 2]
         motion.append(M)
         prev, prev_hist = gray, hist
+    st.update(prev=prev, prev_hist=prev_hist, static_hits=static_hits, static_obs=static_obs, t=t + 1)
     return motion, cuts
 
 

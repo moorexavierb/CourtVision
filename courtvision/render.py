@@ -15,7 +15,7 @@ import pandas as pd
 
 from .court import CourtSpec
 from .kinematics import MAX_SPEED_MPS
-from .video import iter_frames
+from .video import VideoWriter, iter_frames
 
 FLASH_S = 2.0              # how long an event stays on screen
 FONT = cv2.FONT_HERSHEY_SIMPLEX
@@ -100,16 +100,33 @@ def minimap(court: CourtSpec, players: pd.DataFrame, ball_xy, colors, px_per_m: 
 def render_video(video, out_path, tracks: pd.DataFrame, remap: dict, team_of: dict, positions: pd.DataFrame,
                  ball: pd.DataFrame, court: CourtSpec, colors, fps: float, tracking: pd.DataFrame | None = None,
                  hz: float = 10.0, events: pd.DataFrame | None = None, possession=None,
-                 team_names=("Team A", "Team B"), game=None) -> None:
-    """game: gamestate.GameState; its period, clocks, score and timeouts are shown top right."""
-    by_frame = {f: g for f, g in tracks.groupby("frame")}
-    pos_by_frame = {f: g for f, g in positions.groupby("frame")}
-    kin, vel_at = {}, {}   # (sample, id) -> (speed, accel, vx, vy); sample -> {player id: (vx, vy)}
+                 team_names=("Team A", "Team B"), game=None, stride: int = 1, progress: bool = True) -> None:
+    """game: gamestate.GameState; its period, clocks, score and timeouts are shown top right.
+    stride: every how many video frames were processed (the video is drawn at fps = its own / stride).
+
+    Per-frame lookups are array slices, not pandas groups, so a full game (~200,000 frames) renders
+    at the speed of decoding and encoding."""
+    from tqdm.auto import tqdm
+    tracks = tracks.sort_values("frame", kind="stable")
+    t_frame = tracks.frame.to_numpy(int)
+    t_box = tracks[["x1", "y1", "x2", "y2"]].to_numpy(float)
+    t_tid = tracks.track_id.to_numpy(int)
+    t_ref = (tracks.role == "referee").to_numpy()
+    positions = positions.sort_values("frame", kind="stable")
+    p_frame = positions.frame.to_numpy(int) if len(positions) else np.zeros(0, int)
+    kin, vel_at = {}, {}   # (sample, id) -> (speed, accel); sample -> {player id: (vx, vy)}
     if tracking is not None and len(tracking):
-        for r in tracking.itertuples():
-            kin[(int(r.sample), int(r.id))] = (r.speed_mps, r.accel_mps2, r.vx_mps, r.vy_mps)
-            if r.id >= 0:
-                vel_at.setdefault(int(r.sample), {})[int(r.id)] = (r.vx_mps, r.vy_mps)
+        cols = [tracking[c].to_numpy() for c in ("sample", "id", "speed_mps", "accel_mps2", "vx_mps", "vy_mps")]
+        for smp, i, sp, ac, vx, vy in zip(*cols):
+            kin[(int(smp), int(i))] = (sp, ac)
+            if i >= 0:
+                vel_at.setdefault(int(smp), {})[int(i)] = (vx, vy)
+    b_uv = ball[["u", "v"]].to_numpy(float) if len(ball) else np.zeros((0, 2))
+    b_xy = ball[["x_m", "y_m"]].to_numpy(float) if len(ball) else np.zeros((0, 2))
+    game_lines = {}
+    if game is not None and game.table is not None:
+        for i, r in enumerate(game.table.itertuples()):
+            game_lines[i] = game_text(r, game.teams)
     flashes = []   # (first frame, last frame, text, colour)
     tname = lambda t: team_names[int(t)] if t in (0, 1) else "?"
     tcol = lambda t: colors[int(t)] if t in (0, 1) else (200, 200, 200)
@@ -128,54 +145,66 @@ def render_video(video, out_path, tracks: pd.DataFrame, remap: dict, team_of: di
             else:
                 text = f"MISSED SHOT  {tname(e.team)}"
             flashes.append((int(e.frame), int(e.frame + FLASH_S * fps), text, tcol(e.team)))
+    flashes.sort(key=lambda x: x[0])
     writer = None
-    for f, frame in enumerate(iter_frames(video)):
-        if writer is None:
-            h, w = frame.shape[:2]
-            writer = cv2.VideoWriter(str(out_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
-        s = int(round(f / fps * hz))
-        for r in by_frame.get(f, pd.DataFrame()).itertuples():
-            pid = remap.get(r.track_id, r.track_id)
-            team = team_of.get(pid, team_of.get(r.track_id, -1))
-            c = (0, 220, 255) if r.role == "referee" else (colors[team] if team in (0, 1) else (128, 128, 128))
-            cv2.rectangle(frame, (int(r.x1), int(r.y1)), (int(r.x2), int(r.y2)), c, 2)
-            tag = "REF" if r.role == "referee" else str(pid)
-            cv2.putText(frame, tag, (int(r.x1), int(r.y1) - 4), FONT, 0.5, c, 2)
-            if r.role != "referee" and (s, int(pid)) in kin:
-                sp, ac, _, _ = kin[(s, int(pid))]
-                text = kin_text(sp, ac)
-                if text:
-                    label(frame, text, (r.x1, r.y2 + 14), (60, 60, 255) if sp > MAX_SPEED_MPS else (255, 255, 255), 0.4)
-        b_xy = None
-        if f < len(ball):
-            b = ball.iloc[f]
-            b_xy = (b.x_m, b.y_m)
-            if not np.isnan(b.u):
-                cv2.circle(frame, (int(b.u), int(b.v)), 8, (0, 140, 255), 2)
-                if (s, -1) in kin:
-                    text = kin_text(*kin[(s, -1)][:2])
+    n_total = int(ball.frame.max()) + 1 if len(ball) else None
+    try:
+        for f, frame in enumerate(tqdm(iter_frames(video, stride), total=n_total, desc="render", disable=not progress)):
+            if writer is None:
+                h, w = frame.shape[:2]
+                writer = VideoWriter(out_path, fps, (w, h))
+            s = int(round(f / fps * hz))
+            a, b = np.searchsorted(t_frame, [f, f + 1])
+            for k in range(a, b):
+                x1, y1, x2, y2 = t_box[k]
+                tid = int(t_tid[k])
+                pid = remap.get(tid, tid)
+                team = team_of.get(pid, team_of.get(tid, -1))
+                c = (0, 220, 255) if t_ref[k] else (colors[team] if team in (0, 1) else (128, 128, 128))
+                cv2.rectangle(frame, (int(x1), int(y1)), (int(x2), int(y2)), c, 2)
+                tag = "REF" if t_ref[k] else str(pid)
+                cv2.putText(frame, tag, (int(x1), int(y1) - 4), FONT, 0.5, c, 2)
+                if not t_ref[k] and (s, int(pid)) in kin:
+                    sp, ac = kin[(s, int(pid))]
+                    text = kin_text(sp, ac)
                     if text:
-                        label(frame, "ball " + text, (b.u + 10, b.v - 10), (0, 170, 255), 0.4)
-        mini = minimap(court, pos_by_frame.get(f, positions.iloc[:0]), b_xy, colors, velocity=vel_at.get(s))
-        mh, mw = mini.shape[:2]
-        if mh < frame.shape[0] and mw < frame.shape[1]:
-            frame[-mh - 10:-10, -mw - 10:-10] = mini
-        top = f"{f}"
-        if possession is not None and f < len(possession):
-            t = int(possession[f])
-            label(frame, f"possession: {tname(t) if t >= 0 else '-'}", (90, 25), (255, 255, 255), 0.7, 2,
-                  accent=tcol(t) if t >= 0 else None)
-        y = 60
-        for f0, f1, text, col in flashes:
-            if f0 <= f <= f1:
-                label(frame, text, (frame.shape[1] // 2 - 200, y), col, 0.9, 2, accent=col)
-                y += 36
-        cv2.putText(frame, top, (10, 25), FONT, 0.7, (255, 255, 255), 2)
-        if game is not None and 0 <= s < len(game.table):
-            text = game_text(game.table.iloc[s], game.teams)
+                        label(frame, text, (x1, y2 + 14), (60, 60, 255) if sp > MAX_SPEED_MPS else (255, 255, 255), 0.4)
+            bxy = None
+            if f < len(b_uv):
+                bxy = tuple(b_xy[f])
+                u, v = b_uv[f]
+                if not np.isnan(u):
+                    cv2.circle(frame, (int(u), int(v)), 8, (0, 140, 255), 2)
+                    if (s, -1) in kin:
+                        text = kin_text(*kin[(s, -1)])
+                        if text:
+                            label(frame, "ball " + text, (u + 10, v - 10), (0, 170, 255), 0.4)
+            pa, pb = np.searchsorted(p_frame, [f, f + 1])
+            mini = minimap(court, positions.iloc[pa:pb], bxy, colors, velocity=vel_at.get(s))
+            mh, mw = mini.shape[:2]
+            if mh < frame.shape[0] and mw < frame.shape[1]:
+                frame[-mh - 10:-10, -mw - 10:-10] = mini
+            top = f"{f}"
+            if possession is not None and f < len(possession):
+                t = int(possession[f])
+                label(frame, f"possession: {tname(t) if t >= 0 else '-'}", (90, 25), (255, 255, 255), 0.7, 2,
+                      accent=tcol(t) if t >= 0 else None)
+            y = 60
+            for f0, f1, text, col in flashes:
+                if f0 > f:
+                    break
+                if f <= f1:
+                    label(frame, text, (frame.shape[1] // 2 - 200, y), col, 0.9, 2, accent=col)
+                    y += 36
+            cv2.putText(frame, top, (10, 25), FONT, 0.7, (255, 255, 255), 2)
+            text = game_lines.get(s)
             if text:
                 (tw, _), _ = cv2.getTextSize(text, FONT, 0.6, 2)
                 label(frame, text, (frame.shape[1] - tw - 20, 25), (255, 255, 255), 0.6, 2)
-        writer.write(frame)
+            writer.write(frame)
+    except BaseException:
+        if writer is not None:
+            writer.abort()
+        raise
     if writer is not None:
         writer.release()

@@ -83,19 +83,25 @@ def pixel_track(dets: pd.DataFrame, n_frames: int, max_speed_px: float = 90.0, m
 # --------------------------------------------------------------------------- holder
 
 def hand_points(box) -> np.ndarray:
+    """(6, 2) hand points of one box; with arrays for x1, y1, x2, y2, (6, 2, N) for N boxes."""
     x1, y1, x2, y2 = box
     h, cx = y2 - y1, (x1 + x2) / 2
     return np.array([(x1, y1 + .3 * h), (x2, y1 + .3 * h), (x1, y1 + .55 * h), (x2, y1 + .55 * h),
                      (cx, y1), (cx, y1 + .55 * h)])
 
 
-def _box_velocities(tracks: pd.DataFrame) -> dict[tuple[int, int], np.ndarray]:
-    """{(frame, track_id): box-centre velocity in pixels per frame}."""
-    out = {}
-    for tid, g in tracks.sort_values("frame").groupby("track_id"):
-        c = np.column_stack([(g.x1 + g.x2) / 2, (g.y1 + g.y2) / 2])
-        v = np.gradient(c, g.frame.to_numpy(), axis=0) if len(g) > 1 else np.zeros((1, 2))
-        out.update({(int(f), int(tid)): vel for f, vel in zip(g.frame, v)})
+def _row_velocities(tracks: pd.DataFrame) -> np.ndarray:
+    """(N, 2) box-centre velocity in pixels per frame for each row of a tracks table (np.gradient
+    along each track over its frames; 0 for a one-box track)."""
+    out = np.zeros((len(tracks), 2))
+    if not len(tracks):
+        return out
+    tid, f = tracks.track_id.to_numpy(), tracks.frame.to_numpy(float)
+    c = np.column_stack([(tracks.x1 + tracks.x2).to_numpy(float) / 2, (tracks.y1 + tracks.y2).to_numpy(float) / 2])
+    order = np.lexsort((f, tid))
+    for idx in np.split(order, np.flatnonzero(np.diff(tid[order])) + 1):
+        if len(idx) > 1:
+            out[idx] = np.gradient(c[idx], f[idx], axis=0)
     return out
 
 
@@ -112,24 +118,32 @@ def holders(ball_px: np.ndarray, tracks: pd.DataFrame, remap: dict[int, int], fp
     n = len(ball_px)
     out = np.full(n, NO_HOLDER)
     players = tracks[tracks.role == "player"]
-    by_frame = {f: g for f, g in players.groupby("frame")}
-    vel = _box_velocities(players)
+    players = players[players.frame < n].sort_values("frame", kind="stable")
     centre = (ball_px[:, :2] + ball_px[:, 2:]) / 2
     ball_v = np.gradient(centre, axis=0) if n > 1 else np.zeros((n, 2))
-    for f in range(n):
-        g = by_frame.get(f)
-        if g is None or np.isnan(centre[f, 0]):
-            continue
-        best, best_d = NO_HOLDER, np.inf
-        for r in g.itertuples():
-            h = max(r.y2 - r.y1, 1.0)
-            d = np.min(np.linalg.norm(hand_points((r.x1, r.y1, r.x2, r.y2)) - centre[f], axis=1)) / h
-            if r.x1 <= centre[f, 0] <= r.x2 and r.y1 <= centre[f, 1] <= r.y2:
-                d *= 0.5  # inside the box is strong evidence
-            rel = np.linalg.norm(ball_v[f] - vel.get((f, int(r.track_id)), 0)) * fps / h
-            if d <= hold_distance and not rel > max_rel_speed and d < best_d:
-                best, best_d = remap.get(int(r.track_id), int(r.track_id)), d
-        out[f] = best
+    if len(players):
+        # Every (frame, player box) pair at once (a full game has millions): distance from the ball
+        # to the box's nearest hand point, in box heights, and the ball's speed relative to the box.
+        f = players.frame.to_numpy(int)
+        tid = players.track_id.to_numpy(int)
+        x1, y1, x2, y2 = (players[c].to_numpy(float) for c in ("x1", "y1", "x2", "y2"))
+        vel = _row_velocities(players)
+        c = centre[f]
+        h = np.maximum(y2 - y1, 1.0)
+        hp = hand_points((x1, y1, x2, y2))                              # (6, 2, N)
+        with np.errstate(invalid="ignore"):
+            d = np.sqrt(((hp - c.T[None]) ** 2).sum(1)).min(0) / h
+            inside = (x1 <= c[:, 0]) & (c[:, 0] <= x2) & (y1 <= c[:, 1]) & (c[:, 1] <= y2)
+            d = np.where(inside, 0.5 * d, d)                            # inside the box is strong evidence
+            rel = np.linalg.norm(ball_v[f] - vel, axis=1) * fps / h
+            ok = ~np.isnan(c[:, 0]) & (d <= hold_distance) & ~(rel > max_rel_speed)
+        idx = np.flatnonzero(ok)
+        if len(idx):
+            # the nearest per frame (the first listed on a tie)
+            idx = idx[np.lexsort((idx, d[idx], f[idx]))]
+            _, first = np.unique(f[idx], return_index=True)
+            for i in idx[first]:
+                out[f[i]] = remap.get(int(tid[i]), int(tid[i]))
     # Ball not seen (hidden in the hands) between two frames held by the same player: still held.
     f = 0
     while f < n:

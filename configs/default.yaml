@@ -6,11 +6,17 @@ models:
   court_keypoints: models/court_keypoints.pt  # YOLO pose: 18 court landmarks (notebook 01, part B)
   device: null                                # null = cuda if available
 
+video:
+  max_fps: 30          # faster videos (59.94 fps broadcasts) are processed at every 2nd frame; 0 = every frame
+  chunk_s: 600         # model passes over a long video are saved every 10 min of video, so a Colab
+                       # disconnect loses at most one piece; 0 = one piece
+
 detection:
   imgsz: 1280          # broadcast balls are 15-30 px at 1280; smaller loses them
   conf: 0.25           # players, referees, hoops
   ball_conf: 0.10      # the ball is small and blurred, so it gets a lower bar
   batch_size: 16
+  half: true           # half precision on a GPU: about twice as fast on a T4 (ignored on the CPU)
   class_names:         # model class names for each role
     player: [Player]
     referee: [Ref, Referee]
