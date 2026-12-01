@@ -57,6 +57,17 @@ class Tracking:
 
 
 @dataclass
+class Teams:
+    crops_per_track: int = 12        # torso crops per track, spread over its life...
+    crops_every: int = 60            # ...or one every this many frames on long tracks...
+    max_crops_per_track: int = 40    # ...up to this many
+    max_occlusion: float = 0.3       # prefer views whose torso is covered less than this by someone in front
+    palette_size: int = 24           # colours the jersey histograms are built on
+    min_on_court: float = 0.5        # tracks on the court less than this share of the time don't shape the teams
+    referee_ratio: float = 0.7       # a "player" this much closer to the referees' colours than any team's is a referee (0: off)
+
+
+@dataclass
 class Ball:
     max_speed_px: float = 90.0       # per frame; faster jumps are false detections
     max_gap_frames: int = 20         # image-space gaps up to this are interpolated
@@ -90,6 +101,7 @@ class Config:
     detection: Detection = field(default_factory=Detection)
     court: Court = field(default_factory=Court)
     tracking: Tracking = field(default_factory=Tracking)
+    teams: Teams = field(default_factory=Teams)
     ball: Ball = field(default_factory=Ball)
     events: Events = field(default_factory=Events)
     output: Output = field(default_factory=Output)

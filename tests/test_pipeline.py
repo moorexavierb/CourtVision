@@ -6,7 +6,6 @@ Detections and keypoints are what perfect models would report. The test checks t
 every player and the ball in every sample, positions to within centimetres, one id per player,
 teams, and the ball's ground track during the pass.
 """
-import cv2
 import numpy as np
 import pandas as pd
 
@@ -15,6 +14,7 @@ from courtvision.court import NBA, apply_h
 from courtvision.pipeline import analyze, write
 from courtvision.video import save_video
 from conftest import floor_homography
+from players import SKIN, draw_player, finish, floor
 
 FPS, N = 30.0, 90
 JERSEY = {0: (240, 240, 240), 1: (140, 40, 20)}  # BGR
@@ -59,14 +59,18 @@ def scene(P):
 
 
 def frames_for(dets, size):
+    """Broadcast-like frames (tests/players.py): wood floor, players with skin, numbers and trim."""
     def render(wanted):
-        out = {}
-        for f in wanted:
-            img = np.full((size[1], size[0], 3), (120, 170, 214), np.uint8)
-            for k, r in enumerate(dets[(dets.frame == f) & (dets.role == "player")].itertuples()):
-                cv2.rectangle(img, (int(r.x1), int(r.y1)), (int(r.x2), int(r.y2)), JERSEY[int(k >= 5)], -1)
-            out[f] = img
-        return out
+        rng = np.random.default_rng(0)
+        skins = [SKIN[i % len(SKIN)] for i in range(10)]
+        for f in wanted:   # streamed, like the real video reader
+            img = floor(size[1], size[0], rng, paint=JERSEY[1])
+            people = dets[(dets.frame == f) & (dets.role == "player")].reset_index(drop=True)
+            for k in sorted(range(len(people)), key=lambda k: people.y2[k]):   # far players first
+                r = people.iloc[k]
+                draw_player(img, (r.x1 + r.x2) / 2, r.y2, r.y2 - r.y1, JERSEY[int(k >= 5)], JERSEY[int(k < 5)],
+                            skins[k], rng, number=7 + k)
+            yield f, finish(img, rng)
     return render
 
 
@@ -84,6 +88,7 @@ def test_synthetic_play(tmp_path, broadcast_cam):
     who = {i: int(((first - truth(i, 0)) ** 2).sum(axis=1).idxmin()) for i in range(10)}
     assert len(set(who.values())) == 10
     assert len({r.team_of[who[i]] for i in range(5)}) == 1 and r.team_of[who[0]] != r.team_of[who[5]]
+    assert r.team_of[who[0]] == 0 and r.teams.summary["unsure_tracks"] == 0   # team 0 = the white jerseys
 
     # The 10 Hz table: 30 samples (0 to 2.9 s), all ten players and the ball in each.
     t = r.tracking
@@ -119,5 +124,5 @@ def test_synthetic_play(tmp_path, broadcast_cam):
     wide = pd.read_csv(tmp_path / "out" / "tracking_wide.csv")
     assert len(wide) == 30 and sum(c.endswith("_accel_mps2") for c in wide.columns) == 11   # 10 players + ball
     for name in ["tracking.csv", "tracking_wide.csv", "events.csv", "events.parquet", "players_per_frame.parquet", "ball_per_frame.parquet", "frames.csv",
-                 "diagnostics.json", "play_tracked.mp4"]:
+                 "diagnostics.json", "teams.jpg", "play_tracked.mp4"]:
         assert (tmp_path / "out" / name).exists(), name

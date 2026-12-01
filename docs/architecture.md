@@ -15,7 +15,7 @@ analyze(...)
   camera.track_homographies  image -> court mapping for every frame
   camera.confirm_cuts        keep cuts where the mapping really jumps
   track.track_people         track ids for players and referees
-  teams.assign_teams         team per track, by jersey colour
+  pipeline.assign_teams      team per track by jersey colour, referees by colour, ID swaps split
   positions.player_positions court positions per player per frame
   ball.ball_table            ball image track, holder, court position per frame
   output.tracking_table      the 10 Hz table
@@ -68,9 +68,35 @@ referees share one tracker; each track's role is a confidence-weighted vote over
 
 ## Teams (`teams.py`)
 
-For each track, torso crops sampled across its life; in each crop a 2-cluster KMeans separates
-jersey from background (the cluster owning the crop corners); each track's median jersey colour
-(LAB) is clustered into two teams. One decision per track, so no flicker.
+1. Crops: each player and referee track is cut into `teams.crops_per_track` stretches (more on
+   long tracks) and each stretch gives its clearest frame, the one least covered by a box in
+   front of it (feet lower in the picture). The crop is the middle half of the box between
+   shoulders and waist. Frames are streamed from the video, never held all at once.
+2. Colour words: pixels in CIELAB (lightness at half weight, so shading counts less than hue).
+   A `palette_size`-colour palette is learnt from torso pixels plus floor pixels sampled around
+   the players' feet; a colour at least twice as common on the floor as in torsos is floor and is
+   ignored. Each crop is a histogram over the rest.
+3. Two teams: track histograms (square-rooted, Hellinger distance) are clustered in two, then
+   each colour is weighted by how well it separates the groups (Fisher ratio) and the split is
+   redone until stable, so skin, numbers and trim, which both teams show, stop counting. Tracks
+   on the court under `min_on_court` of the time don't shape the split, and a small outlier group
+   (under 15% of the weight) is set aside rather than called a team.
+4. Referees: when the detector found referees, the split has a third group pinned to their
+   colours, and a "player" much closer to it than to either team (`referee_ratio`) becomes a
+   referee. Without the pin, two referees tagged as players can stand out more than the teams do
+   and pass for a team.
+5. Vote: each crop is classified and votes for its track, weighted by how visible it is; the
+   margin times the mean visibility is the track's confidence (`Result.teams.confidence`).
+
+Team 0 wears the lighter jersey. `diagnostics.json` has a `teams` block (jersey colours,
+`separation` = mean silhouette of the split, unsure tracks, referees found by colour), and
+`teams.jpg` shows one crop per track in rows by team, for checking by eye.
+
+The first version took each crop's two dominant colours and called the one owning the crop's
+corners background; a torso crop is mostly shirt, so it often returned skin or floor, and
+opponents ended up on one team. On broadcast-like test players (`tests/players.py`) it got 66 to
+85% of players right; this version gets all of them, apart from players hidden behind someone in
+every sampled frame, which it flags as unsure.
 
 ## Player positions (`positions.py`)
 

@@ -63,7 +63,11 @@ def report(s: dict) -> str:
         f"ball     detected in {pct(b['detected_share'])} of frames, placed on the court in {pct(b['placed_share'])}",
         f"dataset  {d.get('players_per_sample', 0)} players per sample, all ten in {pct(d.get('all_players_share', 0))}, "
         f"ball in {pct(d.get('ball_share', 0))}  {d.get('ball_sources', {})}",
-    ] + ([f"events   {e.get('possession_changes', 0)} possession changes, {e.get('shots', 0)} shots reaching the rim, "
+    ] + ([f"teams    jerseys {' and '.join(t['colours'] or ['?'])}; separation {t['separation']} "
+          f"(1 = far apart, under 0.3 = the two jerseys look alike); {t['unsure_tracks']} of {t['tracks']} "
+          f"tracks unsure; {t['referees_by_colour']} referees the detector called players; "
+          f"{t['crops']} crops ({t['crops_skipped']} skipped, mostly floor)"]
+         if (t := s.get("teams")) is not None else []) + ([f"events   {e.get('possession_changes', 0)} possession changes, {e.get('shots', 0)} shots reaching the rim, "
           f"{e.get('makes', 0)} made ({e.get('makes_confirmed', 0)} confirmed by the other team's inbound, "
           f"{e.get('replay_suspects', 0)} likely replays); team switches split: {p.get('team_switch_splits', 0)}"]
          if (e := s.get("events")) is not None else []))
