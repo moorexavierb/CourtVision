@@ -434,3 +434,21 @@ def test_run_processes_every_other_frame_in_pieces_and_resumes(tmp_path, monkeyp
     pipeline.render(r, video, tmp_path / "marked.mp4", cfg)
     fps, n, _ = video_info(tmp_path / "marked.mp4")
     assert abs(fps - 30.0) < 0.01 and n == N
+
+
+def test_half_precision_uses_the_argument_this_ultralytics_knows(monkeypatch):
+    """Newer Ultralytics replaced half=True with quantize=16 and warns on every predict call that
+    passes half (thousands of lines over a game); older ones only know half."""
+    import sys
+    import types
+    from courtvision.detect import _precision_args
+    assert _precision_args(False) == {}
+    cfg = types.ModuleType("ultralytics.cfg")
+    pkg = types.ModuleType("ultralytics")
+    pkg.cfg = cfg
+    monkeypatch.setitem(sys.modules, "ultralytics", pkg)
+    monkeypatch.setitem(sys.modules, "ultralytics.cfg", cfg)
+    cfg.DEFAULT_CFG_DICT = {"quantize": None, "half": False}
+    assert _precision_args(True) == {"quantize": 16}
+    cfg.DEFAULT_CFG_DICT = {"half": False}
+    assert _precision_args(True) == {"half": True}

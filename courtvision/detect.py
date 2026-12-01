@@ -42,10 +42,11 @@ def detect_objects(frames: Iterable[np.ndarray], model_path: str, cfg: Detection
     roles = role_of_class(model.names, cfg.class_names)
     min_conf = min(cfg.conf, cfg.ball_conf)
     rows, f = [], 0
+    precision = _precision_args(_half(cfg, device))
     with tqdm(total=total, desc="detect") as bar:
         for batch in _batches(frames, cfg.batch_size):
             for res in model.predict(batch, imgsz=cfg.imgsz, conf=min_conf, device=device, verbose=False,
-                                     half=_half(cfg, device)):
+                                     **precision):
                 b = res.boxes
                 for (x1, y1, x2, y2), c, k in zip(b.xyxy.cpu().numpy(), b.conf.cpu().numpy(), b.cls.cpu().numpy()):
                     role = roles.get(int(k))
@@ -66,6 +67,19 @@ def _half(cfg: Detection, device) -> bool:
         return bool(torch.cuda.is_available())
     except ImportError:
         return False
+
+
+def _precision_args(half: bool) -> dict:
+    """The predict argument for half precision in this Ultralytics: newer releases replaced
+    half=True with quantize=16 and warn on every call that passes half; older ones don't know
+    quantize. FP32 passes nothing."""
+    if not half:
+        return {}
+    try:
+        from ultralytics.cfg import DEFAULT_CFG_DICT
+    except ImportError:
+        return {"half": True}
+    return {"quantize": 16} if "quantize" in DEFAULT_CFG_DICT else {"half": True}
 
 
 def detect_keypoints(frames: Iterable[np.ndarray], model_path: str, cfg: Court, device=None,
