@@ -36,12 +36,12 @@ court:
 tracking:
   track_buffer: 60           # frames a lost track survives (screens in the paint)
   relink_max_gap_s: 1.0      # join a track that ends to one that starts this soon after...
-  relink_max_speed_mps: 7.0  # ...if the player could have run between the two points
+  relink_max_speed_mps: 11.0 # ...if the player could have run between the two points (11 m/s: no human is faster)
   smoother: rts              # rts (Kalman + backward pass, offline), kalman (forward only, live), moving_average
   smooth_window_s: 0.3       # moving_average only
   accel_sigma: 4.0           # Kalman: how hard players accelerate (m/s^2)
   meas_sigma: 0.3            # Kalman: foot-point noise on the court (m)
-  max_speed_mps: 11.0        # velocity cap: faster than any NBA sprint
+  max_speed_mps: 11.0        # velocity cap: faster than any NBA sprint (about 25 mph)
   min_track_s: 0.25          # ids seen for less than this (after relinking) are dropped
   max_players_per_team: 5    # extra boxes in a frame go to the shortest-lived ids
   split_team_switches: true  # split a track whose jersey colour changes team mid-way (an ID swap)

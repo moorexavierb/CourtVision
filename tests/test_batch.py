@@ -264,7 +264,7 @@ def test_camera_motion_in_pieces_equals_one_pass():
 
 # ------------------------------------------------------------------ rewritten stages vs the originals
 
-def _relink_reference(pos, team_of, fps, max_gap_s=1.0, max_speed_mps=7.0, slack_m=1.0):
+def _relink_reference(pos, team_of, fps, max_gap_s=1.0, max_speed_mps=11.0, slack_m=1.0):
     """positions.relink before full games: every pair of tracks, one assignment matrix."""
     ends = {}
     for tid, g in pos.sort_values("frame").groupby("track_id"):

@@ -22,7 +22,7 @@ Clips with ground truth (SportsMOT basketball sequences of games held out of tra
 
 Your own clips (no labels): the same pipeline outputs and ``sanity_checks``: things a correct
 tracking dataset of basketball cannot do (more than five players a team at once, running faster
-than about 10 m/s, jumping metres in 0.1 s, two ids standing on one spot), plus plots of players
+than 11 m/s, jumping metres in 0.1 s, two ids standing on one spot), plus plots of players
 per sample, id lifetimes and court paths.
 """
 from __future__ import annotations
@@ -40,8 +40,8 @@ import pandas as pd
 
 from .evaluate import iou_matrix, match, mot_metrics, mot_table
 
-# Physical limits used by sanity_checks. NBA tracking data puts top in-game speeds at about
-# 9-10 m/s (20-22 mph); anything well above is a mis-placed foot point or a swapped id.
+# Physical limits used by sanity_checks. The fastest NBA players can pass 10 m/s in a full sprint;
+# above 11 m/s (about 25 mph) is a mis-placed foot point or a swapped id.
 from ..kinematics import MAX_ACCEL_MPS2, MAX_SPEED_MPS  # noqa: E402  (shared with the video labels)
 MAX_STEP_M = 1.5          # in 0.1 s: 15 m/s
 SAME_SPOT_M = 0.5         # two ids this close for SAME_SPOT_S are one player tracked twice

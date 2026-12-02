@@ -32,9 +32,10 @@ import pandas as pd
 from scipy.signal import savgol_filter
 
 # Plausibility limits, shared by the video (red labels) and the clip checks (training/clip_eval.py).
-# NBA tracking data puts top in-game speeds at about 9-10 m/s (20-22 mph); sprint starts and hard
-# stops peak around 5-8 m/s^2. Values above these are mapping errors or swapped ids.
-MAX_SPEED_MPS = 10.0
+# The NBA has world-class sprinters: a full sprint on a fast break can pass 10 m/s, so only speeds
+# above 11 m/s (about 25 mph, the same as tracking.max_speed_mps) count as impossible. Sprint starts
+# and hard stops peak around 5-8 m/s^2. Values above these are mapping errors or swapped ids.
+MAX_SPEED_MPS = 11.0
 MAX_ACCEL_MPS2 = 10.0
 
 KIN_COLUMNS = ["vx_mps", "vy_mps", "speed_mps", "accel_mps2", "accel_total_mps2"]

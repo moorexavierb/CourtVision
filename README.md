@@ -150,7 +150,7 @@ Also written per run:
   each matched (`pbp_action`, `pbp_player`, `pbp_description`, `pbp_dt_s`, `team_agrees`) and
   the `player_name`. See `courtvision/events.py` for the rules and how reliable each is.
 * per-frame tables, `diagnostics.json` (which stage is weak on this clip) and an annotated video:
-  ids, team colours, speed and acceleration under each player (red above 10 m/s), the ball's
+  ids, team colours, speed and acceleration under each player (red above 11 m/s), the ball's
   speed, a possession banner, flashes for possession changes and shots, and a minimap with
   velocity arrows.
 * `player_numbers.csv` (per player id: jersey number, confidence, reads, name), `jersey_reads.csv`
