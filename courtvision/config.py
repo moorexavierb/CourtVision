@@ -50,12 +50,12 @@ class Court:
 class Tracking:
     track_buffer: int = 60           # frames a lost track survives (screens in the paint)
     relink_max_gap_s: float = 1.0    # join a track that ends to one that starts this soon after
-    relink_max_speed_mps: float = 7.0
+    relink_max_speed_mps: float = 11.0  # a track break is only refused above a humanly impossible speed
     smoother: str = "rts"            # rts (Kalman + backward pass), kalman (forward only, live), moving_average
     smooth_window_s: float = 0.3     # moving_average only
     accel_sigma: float = 4.0         # Kalman: how hard players accelerate (m/s^2, white-noise model)
     meas_sigma: float = 0.3          # Kalman: foot-point noise on the court (m)
-    max_speed_mps: float = 11.0      # velocity cap: faster than any NBA sprint (about 9-10 m/s)
+    max_speed_mps: float = 11.0      # velocity cap: faster than any NBA sprint (kinematics.MAX_SPEED_MPS)
     min_track_s: float = 0.25        # ids seen for less than this (after relinking) are dropped
     max_players_per_team: int = 5    # extra boxes in a frame go to the shortest-lived ids
     split_team_switches: bool = True # split a track whose jersey colour changes team mid-way (an ID swap)

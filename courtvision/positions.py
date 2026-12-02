@@ -67,7 +67,7 @@ def stack_homographies(homographies: list[Optional[np.ndarray]]) -> np.ndarray:
 
 
 def relink(pos: pd.DataFrame, team_of: dict[int, int], fps: float, max_gap_s: float = 1.0,
-           max_speed_mps: float = 7.0, slack_m: float = 1.0) -> dict[int, int]:
+           max_speed_mps: float = 11.0, slack_m: float = 1.0) -> dict[int, int]:
     """{track_id: earlier track_id it continues}. Cheapest links first; each track gets at most one
     predecessor and one successor. Chains resolve to the first track of the chain."""
     if pos.empty:
