@@ -104,6 +104,36 @@ steal give the ball to the other team.
 Validated so far on a scripted quarter in both play-by-play formats; run it on a real game and
 check the Game sheet's numbers.
 
+### Jersey numbers: who each tracked player is
+
+The tracker loses players behind screens, in crowds and at every camera cut, and court relinking
+only mends breaks of about a second. A player's team and number stay the same all game, so with
+`identity.enabled` (on by default):
+
+* **numbers are read** off the upper half of each player box every 0.2 s (boxes at least 80 px
+  tall and mostly uncovered; RapidOCR's text detector and recogniser at two sizes, CPU, offline).
+  Only number-sized text boxes count, which on a 1080p broadcast clip left no wrong reads; most
+  crops show no number (a side view, blur), so reads are sparse and weighed per track, with a
+  two-digit number sometimes read as one of its digits;
+* **the two teams come from the broadcast's score bug**, and their rosters with numbers from the
+  game's NBA.com box score (used only if its teams are the bug's), else a roster CSV
+  (`identity.roster_csv`: team, number, player and a season or from/to dates, e.g. built from
+  Basketball-Reference), else NBA.com's season rosters for the bug's teams. The play-by-play's
+  lineups narrow each read to the five on the court;
+* **tracks are joined and kept apart by number**: relinking never joins two tracks whose reads say
+  two different players, and tracks of one team whose reads say one player are joined however
+  long apart (across cuts and timeouts) unless they are on screen together. A track whose number
+  changes is split (an ID swap between teammates);
+* **players are named** from the roster (`player_numbers.csv`, `player_name` and `jersey_number`
+  in the tables, the workbook's Players sheet), ahead of the play-by-play's votes.
+
+Without a roster (no score bug, or no game date) numbers still join and separate tracks, just
+without names. Checks: `numbers.jpg` (the best-read crop of each track with the number read and
+decided), `jersey_reads.csv` (every read) and `diagnostics.json` `identity`. Validated on synthetic
+players and real broadcast crops; `notebooks/03_compare_jersey_ids.ipynb` measures it on the
+held-out SportsMOT clips (the poster's clip first): HOTA, AssA, IDF1, ID switches and ID timelines
+without and with numbers.
+
 Also written per run:
 
 * `tracking_wide.csv`: the same data with **one row per 10 Hz sample**: `possession_team`,
@@ -123,6 +153,8 @@ Also written per run:
   ids, team colours, speed and acceleration under each player (red above 11 m/s), the ball's
   speed, a possession banner, flashes for possession changes and shots, and a minimap with
   velocity arrows.
+* `player_numbers.csv` (per player id: jersey number, confidence, reads, name), `jersey_reads.csv`
+  and `numbers.jpg` (see Jersey numbers above).
 * `teams.jpg`: one crop per player track in rows by team (Team A wears the lighter jersey), then
   the referees, to check the jersey-colour split by eye; unsure tracks have a red frame.
 * `game_state.csv` (the game state per sample, with `game_clock` as shown, `bug_visible`, timeouts
@@ -130,7 +162,7 @@ Also written per run:
   id, how well each field was read), `pbp_aligned.csv` (the play-by-play with each action's
   sample, time and frame, the players involved, `placed_by`, the tracked event it matched, the
   possession after it and both fives), `lineups.csv` (stints), `player_names.csv` (tracked ids
-  named, with their votes) and `scorebug_layout.png` (the fields found, to check by eye). Every
+  named, with their votes, by jersey number first) and `scorebug_layout.png` (the fields found, to check by eye). Every
   event also gets the period, game clock and score. The annotated video shows a ticker of the last
   official actions and names over the tracked players.
 
@@ -144,6 +176,7 @@ What CourtVision does beyond it:
 | Tracking | ByteTrack on raw boxes | boxes warped into a camera-stable frame, tracker restarted at cuts, broken tracks relinked on the court |
 | Ball on the court | projects the ball box (wrong whenever it is in the air) | holder's spot when held, straight ground line of a pass or shot, floor projection only when loose |
 | Output | annotated video | uniform 10 Hz table plus diagnostics |
+| Player identity | per-clip track ids | jersey numbers read by OCR and matched to the rosters of the bug's teams: tracks joined across gaps and cuts, swaps split, players named |
 | Game state | none | period, game clock, shot clock, score and timeouts per sample, from the score bug, checked against the official play-by-play |
 | Training data | one Roboflow set, random split | several datasets, split by video with near-duplicates tied across datasets, scored per dataset, leave-one-dataset-out cross-validation |
 
@@ -217,6 +250,10 @@ a T4 for the model passes, plus about an hour for each marked-up video.
    diagnostics, the 10 Hz table, the game state, a top-down replay and the video for one game.
    Reads `models/tuned_config.yaml` when it exists. Also runs in local Jupyter (Windows, Mac, Linux).
 3. `notebooks/02_collect_frames_to_label.ipynb`: picks the frames of your clips the models get wrong and exports them with pre-labels for Roboflow; corrected, they feed back into 01.
+4. `notebooks/03_compare_jersey_ids.ipynb`: the held-out SportsMOT clips of notebook 01's Part C1
+   (the poster's `v_2j7kLB-vEEk_c010` first), each run without and with jersey numbers: TrackEval
+   HOTA, AssA, IDF1, ID switches, the ID-change count and both ID timelines, saved to
+   `reports/jersey_ids_compare/`.
 
 Each notebook has a `BRANCH` setting in its clone cell for testing a pull request. Store the
 Roboflow key in Colab **Secrets** as `ROBOFLOW_API_KEY` (and a Hugging Face token as `HF_TOKEN`
@@ -249,6 +286,9 @@ courtvision/
   pbp.py          NBA.com play-by-play and box score: find the game, fetch, parse, timeouts left
   pbp_join.py     play-by-play joined to the tracking: each action's moment, matching, names, checks
   lineups.py      the five on the court for each team, from period starters and substitutions
+  jerseys.py      jersey numbers: which crops to read, OCR, evidence per track, ID swaps split
+  rosters.py      the rosters (with numbers) of the two teams on the score bug: box score, CSV, NBA.com
+  identity.py     numbers matched to rosters: which jersey is which team, relinking by number, names
   teams.py        team by jersey colour (torso colour histograms, floor ignored, vote per track), referees
   positions.py    court positions: project, relink, smooth, speed
   ball.py         ball: image track, holder, court position

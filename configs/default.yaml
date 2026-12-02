@@ -89,6 +89,28 @@ game_state:             # score bug and official play-by-play (courtvision/score
   bug_lag_s: 1.0         # the bug's score changes this long after the ball goes in
   match_window_s: 3.0    # a detected event and an official action this close in time (s) can be the same
 
+identity:               # jersey numbers matched to the game's rosters (courtvision/jerseys.py, rosters.py, identity.py)
+  enabled: true          # read jersey numbers off the players (rapidocr) and use them to join and name player ids
+  every_s: 0.2           # one crop per track this often...
+  min_height_px: 80      # ...of boxes at least this tall...
+  max_occlusion: 0.5     # ...covered less than this by someone in front
+  max_crops_per_track: 150
+  max_crops: 15000       # per video: about an hour of OCR on Colab's CPU (a 30 s clip needs about 1,000)
+  scales: [160, 256]     # text-detector input sizes (short side, px)
+  min_score: 0.6         # OCR reads below this confidence are dropped
+  min_posterior: 0.9     # a track's number is decided at this posterior probability
+  view_gap_s: 0.6        # reads further apart than this count as separate views
+  partial: 0.3           # chance a two-digit number is read as one of its digits
+  off_roster: 0.02       # prior weight on numbers not on the roster
+  on_court_share: 0.85   # prior weight on the five on the court (play-by-play lineups), when known
+  max_overlap_s: 0.1     # tracks of one number are joined only if on screen together at most this long
+  link_llr: 4.0          # join two tracks when their reads say "one player" by this log-likelihood ratio (55 to 1)
+  refuse_llr: 3.0        # refuse a court relink when their reads say "two players" by this (20 to 1)
+  split_llr: 5.0         # split a track (an ID swap) when its reads before and after say "two players" by this (150 to 1)
+  split_switches: true   # split a track where its number changes (an ID swap between teammates)
+  roster_csv: null       # rosters by season or date instead of NBA.com: team, number, player, season (or from/to dates)
+  season_rosters: true   # no box score: the season's rosters of the score bug's two teams from NBA.com
+
 output:
   dir: output
   cache_dir: stubs       # model passes are cached here per video; null disables

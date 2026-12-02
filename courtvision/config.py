@@ -115,6 +115,31 @@ class GameState:
 
 
 @dataclass
+class Identity:
+    """Jersey numbers matched to the game's rosters (jerseys.py, rosters.py, identity.py)."""
+    enabled: bool = True             # read jersey numbers (needs rapidocr; skipped with a warning if missing)
+    every_s: float = 0.2             # one crop per track this often...
+    min_height_px: float = 80.0      # ...of boxes at least this tall (numbers on smaller players are unreadable)...
+    max_occlusion: float = 0.5       # ...covered less than this by someone in front
+    max_crops_per_track: int = 150
+    max_crops: int = 15000           # per video: about an hour of OCR on Colab's CPU (a 30 s clip needs about 1,000)
+    scales: list[int] = field(default_factory=lambda: [160, 256])   # text-detector input sizes (short side, px)
+    min_score: float = 0.6           # OCR reads below this confidence are dropped
+    min_posterior: float = 0.9       # a track's number is decided at this posterior probability
+    view_gap_s: float = 0.6          # reads further apart than this are separate views (count as more evidence)
+    partial: float = 0.3             # chance a two-digit number is read as one of its digits
+    off_roster: float = 0.02         # prior weight on numbers not on the roster (late signings, changed numbers)
+    on_court_share: float = 0.85     # prior weight on the five on the court, when the play-by-play's lineups are known
+    max_overlap_s: float = 0.1       # tracks of one number joined only if on screen together at most this long
+    link_llr: float = 4.0            # join two tracks when their reads say "one player" by this log-likelihood ratio (e^4 = 55 to 1)
+    refuse_llr: float = 3.0          # refuse a court relink when the reads say "two players" by this (e^3 = 20 to 1)
+    split_llr: float = 5.0           # split a track when its reads before and after say "two players" by this (150 to 1)
+    split_switches: bool = True      # split a track where its number changes (an ID swap between teammates)
+    roster_csv: str | None = None    # rosters by season or date (team, number, player, season / from-to): instead of NBA.com
+    season_rosters: bool = True      # no box score: fetch the season's rosters of the bug's teams from NBA.com
+
+
+@dataclass
 class Output:
     dir: str = "output"
     cache_dir: str | None = "stubs"  # model passes are cached here per video; None disables
@@ -134,6 +159,7 @@ class Config:
     ball: Ball = field(default_factory=Ball)
     events: Events = field(default_factory=Events)
     game_state: GameState = field(default_factory=GameState)
+    identity: Identity = field(default_factory=Identity)
     output: Output = field(default_factory=Output)
 
     @classmethod
