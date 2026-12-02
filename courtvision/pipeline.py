@@ -6,7 +6,9 @@
           ─► image -> court mapping for every frame        camera.py (smoothed, jumps rejected)
           ─► track ids through pans and cuts               track.py
           ─► teams by jersey colour, referees, ID swaps split teams.py
-          ─► player court positions (relinked, smoothed)   positions.py
+          ─► jersey numbers read (OCR, cached) and matched to the rosters of the bug's teams
+             (box score, roster file or NBA.com season rosters)  jerseys.py, rosters.py, identity.py
+          ─► player court positions (relinked by court position and number, smoothed)  positions.py
           ─► ball: image track, holder, court position     ball.py
           ─► possession changes, shots and makes           events.py
           ─► 10 Hz table, speed and acceleration           output.py, kinematics.py
@@ -33,11 +35,11 @@ import pandas as pd
 
 from . import ball as ball_mod
 from . import camera, diagnostics, events as events_mod, gamestate, output, pbp as pbp_mod, positions as positions_mod
-from . import lineups as lineups_mod, pbp_join, teams, track
+from . import identity as identity_mod, lineups as lineups_mod, pbp_join, rosters as rosters_mod, teams, track
 from .kinematics import seam_frames
 from .config import Config
 from .court import get_court
-from .video import cached, cached_chunks, frame_stride, iter_frames, iter_frames_at, take, video_info
+from .video import _cache_path, _load, _save, cached, cached_chunks, frame_stride, iter_frames, iter_frames_at, take, video_info
 
 log = logging.getLogger(__name__)
 
@@ -65,6 +67,7 @@ class Result:
     teams: Optional[teams.Teams] = None     # per-track team confidence, referees by colour, crops (teams.py)
     game: Optional[gamestate.GameState] = None  # score, period, clocks, timeouts per sample; play-by-play
     stride: int = 1                   # every how many video frames were processed (video.frame_stride)
+    identity: Optional[identity_mod.Identity] = None  # jersey numbers: reads, per-player numbers and names
 
 
 def run(video: str | Path, cfg: Optional[Config] = None, out_dir: str | Path | None = None,
@@ -119,9 +122,11 @@ def run(video: str | Path, cfg: Optional[Config] = None, out_dir: str | Path | N
                                  lambda ps: ([m for p in ps for m in p[0]], [t for p in ps for t in p[1]]), chunk, n)
     bug = read_score_bug(video, cfg, fps, n, stride)
     pbp_info = load_pbp(video, cfg, bug)
+    rosters = load_rosters(video, cfg, bug, pbp_info)
 
     result = analyze(dets, kps[:n], motion[:n], cuts, fps, size, cfg,
-                     team_frames=lambda wanted: iter_frames_at(video, wanted, stride), bug=bug, pbp_info=pbp_info)
+                     team_frames=lambda wanted: iter_frames_at(video, wanted, stride), bug=bug, pbp_info=pbp_info,
+                     jersey_reader=jersey_reader(video, cfg, stride), rosters=rosters)
     result.stride = stride
     if write_outputs:
         write(result, video, Path(out_dir or cfg.output.dir) / video.stem, cfg)
@@ -142,6 +147,65 @@ def read_score_bug(video: Path, cfg: Config, fps: float, n: int, stride: int = 1
     key = key + ((("stride", stride),) if stride > 1 else ())
     return cached(cfg.output.cache_dir, video, "scorebug", key,
                   lambda: scorebug.read_video(video, gs, fps, n, cfg.output.hz, ocr=ocr, stride=stride))
+
+
+def jersey_reader(video: Path, cfg: Config, stride: int = 1):
+    """reader(tracks, plan) -> (reads, stats) for identity.build: the planned player crops read
+    with jerseys.NumberReader. Every crop's reads are cached (by frame and box) in cache_dir and
+    saved as they come, so a re-run, or a run picked up after a disconnect, reads only new crops.
+    None when identity.enabled is off; a reader returning None (with a warning) without rapidocr."""
+    ic = cfg.identity
+    if not ic.enabled:
+        return None
+    from . import jerseys
+
+    def read(tracks, plan):
+        reader = jerseys.make_reader(ic.scales, ic.min_score)
+        if reader is None:
+            return None
+        cache = cfg.output.cache_dir
+        key = (tuple(ic.scales), ic.min_score, jerseys.READER_VERSION) + ((("stride", stride),) if stride > 1 else ())
+        path = _cache_path(cache, video, "jerseys", key) if cache is not None else None
+        hit = _load(path) if path is not None else None
+        memo = hit[0] if hit is not None else {}
+        save = (lambda m: _save(path, m)) if path is not None else None
+        reads, stats = jerseys.read_numbers(lambda fs: iter_frames_at(video, fs, stride), tracks, plan, reader, memo,
+                                            checkpoint=save)
+        if save is not None and stats["crops_read_now"]:
+            save(memo)
+        return reads, stats
+    return read
+
+
+def load_rosters(video: Path, cfg: Config, bug: Optional[dict], pbp_info: Optional[tuple]):
+    """The two teams' rosters with jersey numbers (rosters.game_rosters): the teams on the score
+    bug, numbers from this game's box score, a roster file or NBA.com's season rosters. None when
+    identity.enabled is off; never stops the run (no roster: numbers still join tracks)."""
+    ic, gs = cfg.identity, cfg.game_state
+    if not ic.enabled:
+        return None
+    game_id = pbp_info[0] if pbp_info is not None else None
+    extra = pbp_info[3] if pbp_info is not None and len(pbp_info) > 3 else {}
+    df = pbp_info[1] if pbp_info is not None and len(pbp_info) > 1 else None
+    date = None
+    if gs.date:
+        try:
+            import datetime as dt
+            date = dt.date.fromisoformat(str(gs.date)[:10])
+        except ValueError:
+            date = pbp_mod.date_in_text(str(gs.date))
+    date = date or pbp_mod.date_in_text(video.stem)
+    try:
+        r = rosters_mod.game_rosters(rosters_mod.bug_teams(bug, gs.home_first), extra.get("roster"), game_id, date,
+                                     ic.roster_csv, ic.season_rosters, cfg.output.cache_dir,
+                                     game_id_given=bool(pbp_mod.parse_game_id(gs.game_id)) if gs.game_id else False,
+                                     box_teams=df.attrs.get("teams") if df is not None else None)
+    except Exception as e:  # noqa: BLE001 - names are extra; the tracking goes on without them
+        log.warning("rosters not loaded: %s", e)
+        return None
+    for note in r.notes:
+        log.info("rosters: %s", note)
+    return r
 
 
 def load_pbp(video: Path, cfg: Config, bug: Optional[dict]) -> Optional[tuple]:
@@ -173,7 +237,7 @@ def load_pbp(video: Path, cfg: Config, bug: Optional[dict]) -> Optional[tuple]:
     df, source = pbp_mod.fetch(game_id, cfg.output.cache_dir, pbp_file=gs.pbp_file, roster=roster)
     if df is None:
         log.warning("play-by-play for game %s not available: %s", game_id, source)
-        return game_id, None, f"not available ({source})"
+        return game_id, None, f"not available ({source})", {"roster": roster, "boxscore": box_src}
     df.attrs["game_id"] = df.attrs.get("game_id") or game_id
     log.info("play-by-play: game %s (%s) from %s, %d actions", game_id, how, source, len(df))
     extra = lineup_inputs(df, roster, box_src, cfg.output.cache_dir, gs.boxscore and roster is not None)
@@ -239,13 +303,21 @@ def build_game_state(bug: Optional[dict], pbp_info: Optional[tuple], n_samples: 
 def analyze(dets: pd.DataFrame, keypoints: np.ndarray, motion: list, cuts: list[int], fps: float,
             size: tuple[int, int], cfg: Optional[Config] = None, team_frames=None,
             team_of: Optional[dict[int, int]] = None, bug: Optional[dict] = None,
-            pbp_info: Optional[tuple] = None) -> Result:
+            pbp_info: Optional[tuple] = None, jersey_reader=None, jersey_reads: Optional[pd.DataFrame] = None,
+            rosters: Optional[rosters_mod.Rosters] = None) -> Result:
     """Everything after the model passes. team_frames(frame list) supplies the frames for jersey
     colours, as {frame: image} or an iterable of (frame, image); or pass team_of directly.
-    bug: the score bug reads (read_score_bug); pbp_info: (game id, play-by-play, source) (load_pbp)."""
+    bug: the score bug reads (read_score_bug); pbp_info: (game id, play-by-play, source) (load_pbp).
+    Jersey numbers (identity.enabled): jersey_reader(tracks, plan) reads the planned crops
+    (pipeline.jersey_reader), or pass the reads table (jersey_reads, track ids of these tracks);
+    rosters: load_rosters."""
     cfg = cfg or Config()
     court = get_court(cfg.court.standard)
     n = len(keypoints)
+    hz = cfg.output.hz
+    n_samples = len(np.arange(0, (n - 1) / fps + 1e-9, 1.0 / hz)) if n else 0
+    # the game state first: the play-by-play's lineups narrow the jersey numbers to the five on the court
+    game = build_game_state(bug, pbp_info, n_samples, fps, cfg)
 
     H, calib = camera.track_homographies(keypoints, motion, court, cfg.court.keypoint_conf,
                                          cfg.court.max_flow_frames, cfg.court.smoothing, cfg.court.reject_m)
@@ -257,16 +329,21 @@ def analyze(dets: pd.DataFrame, keypoints: np.ndarray, motion: list, cuts: list[
     if team_of is None:
         team_info, tracks, splits = assign_teams(tracks, H, court, cfg, team_frames)
         team_of, colors = team_info.team_of, team_info.colors
-    pos, remap = positions_mod.player_positions(tracks, H, court, team_of, fps, cfg.tracking, cuts)
+    ident = None
+    if cfg.identity.enabled and (jersey_reader is not None or jersey_reads is not None):
+        on_court = identity_mod.on_court_numbers(game, pbp_info, rosters, hz, cfg.game_state.bug_lag_s)
+        ident = identity_mod.build(tracks, team_of, fps, cfg.identity, jersey_reads, jersey_reader, rosters,
+                                   on_court, hz)
+        if ident is not None:
+            tracks, team_of = ident.tracks, ident.team_of
+    pos, remap = positions_mod.player_positions(tracks, H, court, team_of, fps, cfg.tracking, cuts,
+                                                numbers=ident.resolver if ident is not None else None)
     ball = ball_mod.ball_table(dets, tracks, remap, pos, H, court, fps, cfg.ball)
     ev, possession = events_mod.detect_events(ball, dets, pos, team_of, cuts, court, fps, cfg.events)
     table = output.tracking_table(pos, ball, n, fps, cfg.output.hz, cuts=cuts, seams=seam_frames(tracks, remap),
                                   speed_window_s=cfg.tracking.speed_window_s,
                                   accel_window_s=cfg.tracking.accel_window_s, possession=possession)
 
-    n_samples = len(np.arange(0, (n - 1) / fps + 1e-9, 1.0 / cfg.output.hz)) if n else 0
-    hz = cfg.output.hz
-    game = build_game_state(bug, pbp_info, n_samples, fps, cfg)
     joined = None
     if game is not None:
         ev = gamestate.add_events(gamestate.annotate_events(ev, game.table, fps, hz),
@@ -278,7 +355,17 @@ def analyze(dets: pd.DataFrame, keypoints: np.ndarray, motion: list, cuts: list[
         joined = join_pbp(game, ev, held, pbp_info, fps, cfg)
         if joined is not None:
             ev = joined.events
-            table = pbp_join.attach_names(table, joined.names)
+    names = joined.names if joined is not None else None
+    if ident is not None:
+        sides = game.summary.get("jersey_teams") if game is not None else None
+        identity_mod.finish(ident, remap, pos.player_id.unique() if len(pos) else [], sides)
+        names = ident.names = identity_mod.merge_names(ident.numbers, names)
+        if game is not None:
+            game.names = names
+        table = identity_mod.attach_numbers(table, ident.numbers)
+        ev = identity_mod.name_events(ev, names)
+    if names is not None:
+        table = pbp_join.attach_names(table, names)
     wide = output.wide_table(table, n_samples, hz, fps, events=ev, possession=possession)
     if game is not None:
         wide = gamestate.attach_wide(wide, game.table)
@@ -292,8 +379,13 @@ def analyze(dets: pd.DataFrame, keypoints: np.ndarray, motion: list, cuts: list[
         summary["teams"] = team_info.summary
     if game is not None:
         summary["game_state"] = game.summary
+    if ident is not None:
+        summary["identity"] = ident.summary
+    elif cfg.identity.enabled:
+        summary["identity"] = {"note": "jersey numbers not read" + (" (rapidocr is not installed)"
+                                                                    if jersey_reader is not None else "")}
     return Result(fps, size, dets, tracks, H, calib, cuts, team_of, remap, pos, ball, table, colors, summary, frames,
-                  ev, possession, wide, team_info, game)
+                  ev, possession, wide, team_info, game, identity=ident)
 
 
 def join_pbp(game: gamestate.GameState, events: pd.DataFrame, held: Optional[np.ndarray], pbp_info: Optional[tuple],
@@ -368,6 +460,10 @@ def write(result: Result, video: Path, out_dir: Path, cfg: Config) -> None:
         cv2.imwrite(str(out_dir / "teams.jpg"), teams.team_sheet(result.teams, result.tracks, result.remap, names))
     if result.game is not None:
         write_game(result.game, video, out_dir, result.stride)
+    if result.identity is not None:
+        write_identity(result.identity, video, out_dir, result.stride, result.remap)
+        if result.game is None and result.identity.names is not None:
+            result.identity.names.to_csv(out_dir / "player_names.csv", index=False)
     log.info("\n%s", diagnostics.report(result.diagnostics))
     if cfg.output.write_video:
         render(result, video, out_dir / f"{video.stem}_tracked.mp4", cfg)
@@ -382,6 +478,28 @@ def render(result: Result, video: Path, path: Path, cfg: Config) -> None:
                  get_court(cfg.court.standard), teams.team_bgr(result.team_colors), result.fps,
                  tracking=result.tracking, hz=cfg.output.hz, events=result.events, possession=result.possession,
                  team_names=cfg.output.team_names, game=result.game, stride=result.stride)
+
+
+def write_identity(ident: identity_mod.Identity, video: Path, out_dir: Path, stride: int = 1,
+                   remap: Optional[dict] = None) -> None:
+    """player_numbers.csv (per player id: number, confidence, name), jersey_reads.csv (every
+    number read, per crop), numbers.jpg (crops that showed a number, by player id, for checking by eye)."""
+    if ident.numbers is not None:
+        ident.numbers.to_csv(out_dir / "player_numbers.csv", index=False)
+    ident.reads.to_csv(out_dir / "jersey_reads.csv", index=False)
+    if len(ident.reads) and video.exists():
+        import cv2
+        from .jerseys import number_sheet, sheet_frames
+        remap = remap or {}
+        decided = {}
+        if ident.numbers is not None:
+            decided = {int(r.player_id): r.jersey_number for r in ident.numbers.itertuples() if r.jersey_number}
+        labels = {int(t): f"id {remap.get(int(t), int(t))} #{decided.get(remap.get(int(t), int(t)), '?')}"
+                  for t in ident.reads.track_id.unique()}
+        frames = dict(iter_frames_at(video, sheet_frames(ident.reads), stride))
+        sheet = number_sheet(frames, ident.reads, labels)
+        if sheet is not None:
+            cv2.imwrite(str(out_dir / "numbers.jpg"), sheet)
 
 
 def write_game(game: gamestate.GameState, video: Path, out_dir: Path, stride: int = 1) -> None:

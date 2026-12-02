@@ -26,7 +26,7 @@ Table, one row per player per frame:
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Callable, Optional
 
 import numpy as np
 import pandas as pd
@@ -67,9 +67,11 @@ def stack_homographies(homographies: list[Optional[np.ndarray]]) -> np.ndarray:
 
 
 def relink(pos: pd.DataFrame, team_of: dict[int, int], fps: float, max_gap_s: float = 1.0,
-           max_speed_mps: float = 7.0, slack_m: float = 1.0) -> dict[int, int]:
+           max_speed_mps: float = 7.0, slack_m: float = 1.0,
+           cannot_link: Optional[Callable[[int, int], bool]] = None) -> dict[int, int]:
     """{track_id: earlier track_id it continues}. Cheapest links first; each track gets at most one
-    predecessor and one successor. Chains resolve to the first track of the chain."""
+    predecessor and one successor. Chains resolve to the first track of the chain. cannot_link(a, b):
+    True forbids joining the two tracks (identity.Resolver: their jersey numbers differ)."""
     if pos.empty:
         return {}
     ends = {}
@@ -98,7 +100,7 @@ def relink(pos: pd.DataFrame, team_of: dict[int, int], fps: float, max_gap_s: fl
                 continue
             reach = slack_m + max_speed_mps * gap / fps
             dist = float(np.hypot(*(b_start - a_end)))
-            if dist <= reach:
+            if dist <= reach and not (cannot_link is not None and cannot_link(int(a), int(b))):
                 cands.append((dist / reach + gap / max_gap, a, b))
     nxt, prv = {}, {}
     # Maximum-weight matching: as many links as possible, then the cheapest set. Every allowed link
@@ -274,10 +276,15 @@ def basketball_limits(pos: pd.DataFrame, team_of: dict[int, int], fps: float, mi
 
 
 def player_positions(tracks: pd.DataFrame, homographies: list, court: CourtSpec, team_of: dict[int, int],
-                     fps: float, cfg, cuts: Optional[list[int]] = None) -> tuple[pd.DataFrame, dict[int, int]]:
-    """project -> relink -> basketball limits -> smooth. Returns (positions table with team, track remap)."""
+                     fps: float, cfg, cuts: Optional[list[int]] = None, numbers=None) -> tuple[pd.DataFrame, dict[int, int]]:
+    """project -> relink -> basketball limits -> smooth. Returns (positions table with team, track remap).
+    numbers: an identity.Resolver; relinking then never joins two tracks with different jersey
+    numbers, and afterwards joins the tracks of one number (any gap, across cuts)."""
     pos = project(tracks, homographies, court)
-    remap = relink(pos, team_of, fps, cfg.relink_max_gap_s, cfg.relink_max_speed_mps)
+    remap = relink(pos, team_of, fps, cfg.relink_max_gap_s, cfg.relink_max_speed_mps,
+                   cannot_link=numbers.cannot_link if numbers is not None else None)
+    if numbers is not None:
+        remap = numbers.link(pos, remap)
     pos = pos.assign(player_id=pos.track_id.map(lambda t: remap.get(t, t)) if len(pos) else [])
     pos = basketball_limits(pos, team_of, fps, cfg.min_track_s, cfg.max_players_per_team)
     out = smooth(pos, fps, cfg.smooth_window_s, cfg.max_fill_s, cfg.smoother, cuts, cfg.max_speed_mps,

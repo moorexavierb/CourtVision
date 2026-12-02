@@ -395,3 +395,146 @@ def evaluate_own_clip(video: Path, cfg, out_dir: Path, start_s: float = 0.0, sec
 def summary_table(per_clip: dict[str, dict], which: str = "linked") -> pd.DataFrame:
     """mot_table over the GT clips (overall row combined by TrackEval)."""
     return mot_table({k: dict(v[which]) for k, v in per_clip.items()})
+
+
+# ----------------------------------------------------------------- jersey numbers: before and after
+
+def read_mot(path: Path) -> dict[int, dict[int, list[float]]]:
+    """{frame id: {id: [x0, y0, x1, y1]}} from a MOTChallenge text file (write_mot's, or gt/gt.txt;
+    rows marked ignore are skipped)."""
+    out: dict[int, dict[int, list[float]]] = {}
+    for line in open(path):
+        p = line.strip().split(",")
+        if len(p) < 6 or (len(p) > 6 and float(p[6]) == 0):
+            continue
+        f, tid = int(float(p[0])), int(float(p[1]))
+        x, y, w, h = map(float, p[2:6])
+        out.setdefault(f, {})[tid] = [x, y, x + w, y + h]
+    return out
+
+
+def id_changes(players_image: pd.DataFrame) -> dict:
+    """Counted as on the poster's ID timeline: per real player, runs of one id (a missed frame ends
+    a run); a change is a run whose id differs from the run before. Also the ids covering each player."""
+    pi = players_image[players_image.gt_id >= 0].sort_values("frame_id")
+    changes, per_player = 0, {}
+    for gid, g in pi.groupby("gt_id"):
+        brk = (g.player_id != g.player_id.shift()) | (g.frame_id.diff() != 1)
+        prev = None
+        for _, r in g.groupby(brk.cumsum()):
+            p = int(r.player_id.iloc[0])
+            if prev is not None and prev != p:
+                changes += 1
+            prev = p
+        per_player[int(gid)] = int(g.player_id.nunique())
+    return {"id_changes": changes, "track_ids": int(pi.player_id.nunique()),
+            "ids_per_player": round(float(np.mean(list(per_player.values()))), 2) if per_player else None}
+
+
+def plot_id_timelines(tables: dict[str, pd.DataFrame], fps: float, out: Path, title: str = "") -> Path:
+    """The poster's ID timeline (one row per real player, one colour per id, black ticks at id
+    changes, gaps where the player is missed), one panel per table, on one time axis."""
+    import matplotlib
+    matplotlib.use("Agg", force=False)
+    import matplotlib.pyplot as plt
+    cmap = [matplotlib.colormaps["tab20"](i) for i in range(20)] + [matplotlib.colormaps["tab20b"](i) for i in range(20)]
+    players = sorted({int(g) for pi in tables.values() for g in pi.gt_id.unique() if g >= 0})
+    t_max = max(float(pi.frame_id.max()) for pi in tables.values()) / fps + 0.2
+    fig, axes = plt.subplots(len(tables), 1, figsize=(14.3, 0.42 * len(players) * len(tables) + 1.6 * len(tables)),
+                             sharex=True, squeeze=False)
+    for ax, (label, pi) in zip(axes[:, 0], tables.items()):
+        pi = pi[pi.gt_id >= 0].sort_values("frame_id")
+        ids = {pid: cmap[i % len(cmap)] for i, pid in enumerate(sorted(pi.player_id.unique()))}
+        for row, gid in enumerate(players):
+            g = pi[pi.gt_id == gid]
+            brk = (g.player_id != g.player_id.shift()) | (g.frame_id.diff() != 1)
+            prev = None
+            for _, r in g.groupby(brk.cumsum()):
+                p = int(r.player_id.iloc[0])
+                t0, t1 = (r.frame_id.iloc[0] - 1) / fps, r.frame_id.iloc[-1] / fps
+                ax.broken_barh([(t0, t1 - t0)], (row - 0.38, 0.76), color=ids[p], linewidth=0)
+                if prev is not None and prev != p:
+                    ax.plot([t0, t0], [row - 0.5, row + 0.5], color="#191919", lw=2.0)
+                prev = p
+        c = id_changes(pi)
+        ax.set_yticks(range(len(players)), [f"player {i + 1}" for i in range(len(players))], fontsize=10)
+        ax.invert_yaxis()
+        ax.set_xlim(0, t_max)
+        ax.set_title(f"{label}: {c['id_changes']} ID changes, {c['track_ids']} track IDs "
+                     f"({c['ids_per_player']} per player)", fontsize=13, loc="left")
+        for side in ("top", "right"):
+            ax.spines[side].set_visible(False)
+    axes[-1, 0].set_xlabel("seconds")
+    if title:
+        fig.suptitle(title, fontsize=15, fontweight="bold", x=0.01, ha="left")
+    fig.tight_layout()
+    fig.savefig(out, dpi=150)
+    plt.close(fig)
+    return Path(out)
+
+
+COMPARE_COLUMNS = ["hota", "deta", "assa", "idf1", "mota", "id_switches", "id_changes", "track_ids", "ids_per_player",
+                   "pred_ids", "recall", "precision"]
+
+
+def compare_identity(video: Path, gt_mot: Path, cfg, out_dir: Path, first_frame_id: int = 1,
+                     title: Optional[str] = None) -> dict:
+    """The pipeline twice on one labelled clip, jersey numbers off and on (identity.enabled), the
+    rest unchanged: scored like evaluate_gt_clip's "after_relink" (TrackEval HOTA, AssA, IDF1, ID
+    switches) plus the poster's ID-change count, and both ID timelines in one picture.
+
+    video: the clip as evaluate_gt_clip saved it (<clip>.mp4); gt_mot: its gt_mot.txt (frame ids
+    from first_frame_id, SportsMOT's 1). The model passes are cached (output.cache_dir), so the
+    second run only redoes the tracking. Writes, in out_dir: without_numbers/ and with_numbers/
+    (the pipeline's outputs, players_image.csv), compare.json, id_timeline_compare.png.
+    Returns {"table": metrics per run, "runs": {name: {metrics, players_image, result}}}."""
+    from .. import pipeline
+    video, out_dir = Path(video), Path(out_dir)
+    title = title or video.stem
+    gt = read_mot(gt_mot)
+    runs, rows = {}, {}
+    for name, on in (("without numbers", False), ("with numbers", True)):
+        c = copy.deepcopy(cfg)
+        c.identity.enabled = on
+        c.output.write_video = False
+        d = out_dir / name.replace(" ", "_")
+        result = pipeline.run(video, c, out_dir=d, write_outputs=True)
+        ids = [first_frame_id + f for f in range(len(result.homographies))]
+        keep = set(ids)
+        g = {f: b for f, b in gt.items() if f in keep}
+        pred = pred_tracks(result.tracks, ids, result.remap)
+        m = mot_metrics(g, pred)
+        raw = m.pop("_raw", None)
+        matches = match_frames(g, pred)
+        pi = image_table(result, ids, matches)
+        pi.to_csv(d / "players_image.csv", index=False)
+        write_mot(pred, d / "pred_mot.txt")
+        m.update(id_changes(pi))
+        rows[name] = {k: m.get(k) for k in COMPARE_COLUMNS}
+        runs[name] = {"metrics": {**m, "_raw": raw}, "players_image": pi, "result": result,
+                      "identity": (result.diagnostics.get("identity") or {})}
+    fps = runs["without numbers"]["result"].fps
+    plot_id_timelines({k: v["players_image"] for k, v in runs.items()}, fps, out_dir / "id_timeline_compare.png", title)
+    table = pd.DataFrame(rows).T[COMPARE_COLUMNS]
+    (out_dir / "compare.json").write_text(json.dumps(
+        {"clip": title, "metrics": rows, "identity": runs["with numbers"]["identity"]}, indent=2, default=float))
+    return {"table": table, "runs": runs}
+
+
+def compare_table(per_clip: dict[str, dict]) -> pd.DataFrame:
+    """compare_identity over several clips: per clip and overall (TrackEval's combination), each
+    without and with numbers, with the ID-change counts summed."""
+    parts = []
+    for name in ("without numbers", "with numbers"):
+        t = mot_table({k: dict(v["runs"][name]["metrics"]) for k, v in per_clip.items()})
+        extra = pd.DataFrame({k: {c: v["runs"][name]["metrics"].get(c) for c in ("id_changes", "track_ids", "ids_per_player")}
+                              for k, v in per_clip.items()}).T
+        extra.loc["overall"] = {"id_changes": int(extra.id_changes.sum()), "track_ids": int(extra.track_ids.sum()),
+                                "ids_per_player": round(float(extra.ids_per_player.astype(float).mean()), 2)}
+        t = t.drop(columns=[c for c in extra.columns if c in t.columns]).join(extra)
+        t.insert(0, "run", name)
+        parts.append(t.reindex(columns=["run"] + COMPARE_COLUMNS))
+    out = pd.concat(parts).rename_axis("clip").reset_index()
+    order = {c: i for i, c in enumerate(list(per_clip) + ["overall"])}
+    out = out.assign(_c=out["clip"].map(order), _r=out["run"].map({"without numbers": 0, "with numbers": 1}))
+    return out.sort_values(["_c", "_r"]).drop(columns=["_c", "_r"]).reset_index(drop=True)

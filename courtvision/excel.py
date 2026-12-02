@@ -48,14 +48,17 @@ GUIDE = [
      "speed (m/s), acceleration along the run (m/s², + speeding up), whether the player holds the ball"),
     ("Events", "event, cause, team, player_id", "possession_change (made_shot, defensive_rebound, steal_or_turnover), offensive_rebound, shot, timeout"),
     ("Events", "made, points, shot_distance_m, confirmed, replay_suspect", "shots reaching the rim; confirmed = the other team inbounded"),
-    ("Players", "player_id", "one id per tracked player stretch: ids restart at camera cuts, so one real player has several ids over a game"),
+    ("Players", "player_id", "one id per tracked player stretch: ids restart at camera cuts, so one real player can have several ids "
+     "over a game (fewer when jersey numbers join them)"),
     ("Tracking 10 Hz", "pbp_possession, pbp_event", "official: team with the ball, and the play-by-play's actions at this sample"),
     ("Tracking 10 Hz", "away_on_court, home_on_court", "official: each team's five on the court (from substitutions)"),
     ("Events", "pbp_action, pbp_player, pbp_made, pbp_points, pbp_dt_s",
      "the official action the tracked event matched; pbp_dt_s = tracked minus official time (s)"),
-    ("Events", "player_name", "the official name of the tracked player (when the play-by-play names the id)"),
-    ("Players", "player_name, name_votes, votes_total",
-     "official name by vote over matched shots, rebounds and steals (60% of the id's votes)"),
+    ("Events", "player_name, jersey_number", "the tracked player's name (from the jersey number, else the play-by-play) and number"),
+    ("Players", "jersey_number, number_confidence", "the number read off the jersey, decided on all the id's reads, and its probability"),
+    ("Players", "player_name, name_source",
+     "the roster's player wearing that number for that team, else the play-by-play's vote over matched shots, rebounds "
+     "and steals (name_votes of votes_total, 60% needed)"),
     ("Play-by-play", "period, game_clock, action, player, description", "NBA.com's official play-by-play"),
     ("Play-by-play", "time_s, sample, frame, placed_by",
      "where the action happens in the video, and how that was found: tracked event, score bug, clock stop, "
@@ -258,7 +261,9 @@ def write_workbook(out_dir: str | Path, xlsx: str | Path, info: Optional[dict] =
     _sheet(wb, "Events", _bools(events) if len(events) else events, widths={"pbp_description": 50})
     players = player_summary(tracking, hz)
     if names is not None and len(names):
-        players = players.merge(names[["player_id", "player_name", "name_votes", "votes_total"]], on="player_id", how="left")
+        cols = [c for c in ["player_id", "jersey_number", "number_confidence", "player_name", "name_source", "name_votes",
+                            "votes_total"] if c in names.columns]
+        players = players.merge(names[cols], on="player_id", how="left")
     _sheet(wb, "Players", players)
     if pbp is not None and len(pbp):
         _sheet(wb, "Play-by-play", pbp, widths={"description": 50, "away_on_court": 60, "home_on_court": 60})
