@@ -243,6 +243,22 @@ def fetch_team_roster(team: str, season: int, cache_dir=None, timeout: Optional[
     return df, "NBA Stats commonteamroster"
 
 
+def game_roster_copy(game_id: str, teams: dict, cache_dir=None) -> tuple[Optional[pd.DataFrame], str]:
+    """(roster table, "") from ESPN's roster for this game (mirror.box_json), or (None, why): for
+    when NBA.com's box score came without numbers. Only used when its teams are the bug's."""
+    from . import mirror
+    from .pbp import parse_boxscore
+    try:
+        box = parse_boxscore(mirror.box_json(game_id, cache_dir))
+    except Exception as e:  # noqa: BLE001 - no copy: season rosters next
+        return None, f"{type(e).__name__} {e}"[:200]
+    codes = [t for t in pd.unique(box.team) if isinstance(t, str)]
+    if not same_teams(teams, dict(enumerate(codes))):
+        return None, f"its teams ({'/'.join(codes)}) are not the bug's"
+    t = from_box(box, teams)
+    return (t, "") if t.number.notna().any() else (None, "no numbers")
+
+
 # --------------------------------------------------------------------------- all of it
 
 def game_rosters(bug_sides: dict, box: Optional[pd.DataFrame], game_id: Optional[str] = None,
@@ -276,6 +292,12 @@ def game_rosters(bug_sides: dict, box: Optional[pd.DataFrame], game_id: Optional
         notes.append("the box score has no jersey numbers (NBA Stats v2 format)")
         if not teams:
             return Rosters(empty, {}, "none", notes)
+        if game_id:            # the numbers worn that night, from ESPN's roster for the game (mirror.py)
+            t, why = game_roster_copy(game_id, teams, cache_dir)
+            if t is not None:
+                notes.append("numbers from ESPN's roster for this game (GitHub copy)")
+                return Rosters(t, teams, "game roster copy (ESPN, GitHub)", notes)
+            notes.append(f"game roster copy: {why}")
     season = season_of(game_id) if game_id else (season_of_date(date) if date else None)
     if roster_csv:
         t, how = from_csv(roster_csv, teams, date, season)

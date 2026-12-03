@@ -178,7 +178,9 @@ def track_homographies(keypoints: np.ndarray, motion: list[Optional[np.ndarray]]
     mirror image).
     """
     n = len(keypoints)
-    fits, mirrored = _drop_mirrored([fit_homography(k, court, min_conf) for k in keypoints], keypoints, min_conf)
+    fits, mirrored = _drop_mirrored([fit_homography(k, court, min_conf) for k in
+                                     tqdm(keypoints, desc="court mapping", disable=n < 5000, mininterval=2)],
+                                    keypoints, min_conf)
     INF = 10 ** 9
     fwd: list[Optional[np.ndarray]] = [None] * n
     age_f = [INF] * n

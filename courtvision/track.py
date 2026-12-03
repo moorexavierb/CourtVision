@@ -21,6 +21,7 @@ from typing import Optional
 
 import numpy as np
 import pandas as pd
+from tqdm.auto import tqdm
 
 TRACK_COLUMNS = ["frame", "track_id", "role", "x1", "y1", "x2", "y2", "conf"]
 
@@ -57,7 +58,7 @@ def track_people(dets: pd.DataFrame, n_frames: int, fps: float, motion: Optional
     cuts = set(cuts or [])
     tracker, C, offset, max_id = new_tracker(), np.eye(3), 0, 0
     out_frame, out_id, out_row = [], [], []
-    for t in range(n_frames):
+    for t in tqdm(range(n_frames), desc="track players", disable=n_frames < 5000, mininterval=2):
         if t in cuts:  # new shot: fresh tracker, fresh ids, new reference frame
             tracker, C, offset = new_tracker(), np.eye(3), max_id
         elif motion is not None and t < len(motion) and motion[t] is not None:

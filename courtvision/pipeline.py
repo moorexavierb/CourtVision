@@ -26,6 +26,7 @@ from __future__ import annotations
 import copy
 import json
 import logging
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional
@@ -316,26 +317,36 @@ def analyze(dets: pd.DataFrame, keypoints: np.ndarray, motion: list, cuts: list[
     n = len(keypoints)
     hz = cfg.output.hz
     n_samples = len(np.arange(0, (n - 1) / fps + 1e-9, 1.0 / hz)) if n else 0
+    # a full game spends about 20 minutes here: say which step is running (progress bars for the long ones)
+    reads_numbers = cfg.identity.enabled and (jersey_reader is not None or jersey_reads is not None)
+    t0, steps, n_steps = time.time(), iter(range(1, 9)), 6 + (team_of is None) + reads_numbers
+    step = lambda what: log.info("analysis %d/%d: %s (%.0f s so far)", next(steps), n_steps, what, time.time() - t0)
+    step("game state from the score bug and the play-by-play")
     # the game state first: the play-by-play's lineups narrow the jersey numbers to the five on the court
     game = build_game_state(bug, pbp_info, n_samples, fps, cfg)
 
+    step("court mapping")
     H, calib = camera.track_homographies(keypoints, motion, court, cfg.court.keypoint_conf,
                                          cfg.court.max_flow_frames, cfg.court.smoothing, cfg.court.reject_m)
     cuts = camera.confirm_cuts(cuts, H, size)
     H = camera.stabilize_homographies(H, cuts, size, cfg.court.stabilize_window, cfg.court.jump_m, calib)
+    step("tracking players")
     tracks = track.track_people(dets, n, fps, motion, cuts, cfg.tracking.track_buffer)
 
     colors, splits, team_info = None, {}, None
     if team_of is None:
+        step("teams by jersey colour")
         team_info, tracks, splits = assign_teams(tracks, H, court, cfg, team_frames)
         team_of, colors = team_info.team_of, team_info.colors
     ident = None
-    if cfg.identity.enabled and (jersey_reader is not None or jersey_reads is not None):
+    if reads_numbers:
+        step("jersey numbers (crops read before come from the cache)")
         on_court = identity_mod.on_court_numbers(game, pbp_info, rosters, hz, cfg.game_state.bug_lag_s)
         ident = identity_mod.build(tracks, team_of, fps, cfg.identity, jersey_reads, jersey_reader, rosters,
                                    on_court, hz)
         if ident is not None:
             tracks, team_of = ident.tracks, ident.team_of
+    step("court positions, ball and events")
     pos, remap = positions_mod.player_positions(tracks, H, court, team_of, fps, cfg.tracking, cuts,
                                                 numbers=ident.resolver if ident is not None else None)
     ball = ball_mod.ball_table(dets, tracks, remap, pos, H, court, fps, cfg.ball)
@@ -345,6 +356,7 @@ def analyze(dets: pd.DataFrame, keypoints: np.ndarray, motion: list, cuts: list[
                                   accel_window_s=cfg.tracking.accel_window_s, possession=possession)
 
     joined = None
+    step("10 Hz tables and the play-by-play join")
     if game is not None:
         ev = gamestate.add_events(gamestate.annotate_events(ev, game.table, fps, hz),
                                   gamestate.annotate_events(game.timeouts, game.table, fps, hz))
@@ -371,6 +383,7 @@ def analyze(dets: pd.DataFrame, keypoints: np.ndarray, motion: list, cuts: list[
         wide = gamestate.attach_wide(wide, game.table)
         if joined is not None:
             wide = pbp_join.attach_wide(wide, joined.per_sample)
+    step("diagnostics")
     frames = diagnostics.frame_table(n, calib, dets, pos, ball)
     summary = diagnostics.summarize(frames, tracks, remap, cuts, fps, output.coverage(table, n_samples))
     summary["events"] = events_mod.summarize(ev)
@@ -384,6 +397,7 @@ def analyze(dets: pd.DataFrame, keypoints: np.ndarray, motion: list, cuts: list[
     elif cfg.identity.enabled:
         summary["identity"] = {"note": "jersey numbers not read" + (" (rapidocr is not installed)"
                                                                     if jersey_reader is not None else "")}
+    log.info("analysis done in %.0f s", time.time() - t0)
     return Result(fps, size, dets, tracks, H, calib, cuts, team_of, remap, pos, ball, table, colors, summary, frames,
                   ev, possession, wide, team_info, game, identity=ident)
 
