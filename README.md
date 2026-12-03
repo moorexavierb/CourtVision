@@ -245,7 +245,7 @@ a T4 for the model passes, plus about an hour for each marked-up video.
    page), so the official play-by-play checks the score bug; where neither answers, paste the
    game's nba.com address into `games.csv` and run again. Titles that name players instead of
    teams ("Walk-Off Winner By LBJ") get the teams from the video's description, and failing that
-   from the score bug; the same game downloaded twice is run once. Resumable: after a Colab disconnect, run all again; finished games are skipped and the
+   from the score bug; the same game downloaded twice is run once. To run one game only, set `ONLY_GAME` in its settings (a row of the games table, or part of the name, e.g. `"Lowry"`). Resumable: after a Colab disconnect, run all again; finished games are skipped and the
    model passes continue from their last saved piece (every 10 minutes of video). Then it shows
    diagnostics, the 10 Hz table, the game state, a top-down replay and the video for one game.
    Reads `models/tuned_config.yaml` when it exists. Also runs in local Jupyter (Windows, Mac, Linux).

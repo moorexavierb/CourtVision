@@ -452,3 +452,31 @@ def test_half_precision_uses_the_argument_this_ultralytics_knows(monkeypatch):
     assert _precision_args(True) == {"quantize": 16}
     cfg.DEFAULT_CFG_DICT = {"half": False}
     assert _precision_args(True) == {"half": True}
+
+
+def test_one_game_only(tmp_path, monkeypatch):
+    """ONLY_GAME in notebook 00: a row number or part of the name picks one game; the others are
+    left as they are and stay in games.csv."""
+    titles = [TITLE, "Lowry & Wade Duel | Raptors vs Heat | May 7, 2016",
+              "Kawhi Game 7 Winner | 76ers vs Raptors | May 12, 2019"]
+    paths = [_video(tmp_path / f"{i + 1:02d}_{batch.slug(t)}.mp4") for i, t in enumerate(titles)]
+    out = tmp_path / "out"
+    games = batch.prepare(paths, out, n_videos=0, youtube=False, lookup_ids=False)
+    assert batch.pick(games, None) == games and batch.pick(games, 2) == [games[2]]
+    assert batch.pick(games, "lowry") == [games[1]] and batch.pick(games, "2019-05-12") == [games[2]]
+    with pytest.raises(ValueError, match="matches 2 games"):
+        batch.pick(games, "Raptors")
+    with pytest.raises(ValueError, match="rows 0 to 2"):
+        batch.pick(games, 5)
+    ran = []
+
+    def fake(g, cfg, out_root, render):
+        ran.append((g.file, render))
+        (out_root / f"{g.label}.xlsx").write_text("x")
+        g.excel, g.status = f"{g.label}.xlsx", "done"
+        return "result"
+    monkeypatch.setattr(batch, "run_one", fake)
+    last_game, result = batch.run_all(games, None, out, only=batch.pick(games, "Lowry"))
+    assert ran == [(paths[1].name, False)] and last_game is games[1] and result == "result"
+    table = pd.read_csv(out / "games.csv", dtype=str, keep_default_na=False)
+    assert list(table.status) == ["to do", "done", "to do"]
