@@ -104,13 +104,18 @@ def date_in_text(text: str) -> Optional[dt.date]:
     return None
 
 
-_DOWN: set[str] = set()   # hosts that did not answer this session: not asked again
+# A host that blocks this machine (stats.nba.com blocks many cloud servers) makes every request
+# wait for its timeout; after DOWN_AFTER failures in a row it is not asked again this session. One
+# slow answer is not enough: stats.nba.com sometimes takes longer than the timeout and then answers.
+DOWN_AFTER = 3
+_FAILS: dict[str, int] = {}
+_DOWN: set[str] = set()
 
 
 def _fetch(url: str, timeout: float, headers: Optional[dict] = None) -> bytes:
     host = urllib.parse.urlsplit(url).netloc
     if host in _DOWN:
-        raise ConnectionError(f"{host} did not answer earlier")
+        raise ConnectionError(f"{host} did not answer {DOWN_AFTER} requests in a row earlier")
     req = urllib.request.Request(url, headers=headers or HEADERS)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -118,10 +123,14 @@ def _fetch(url: str, timeout: float, headers: Optional[dict] = None) -> bytes:
             if r.headers.get("Content-Encoding", "") == "gzip" or data[:2] == b"\x1f\x8b":
                 data = gzip.decompress(data)
     except urllib.error.HTTPError:
-        raise                      # the host answers (a missing game, a refused request): ask again later
-    except (urllib.error.URLError, TimeoutError, OSError):
-        _DOWN.add(host)            # blocked or timing out: skip this host for the rest of the run
+        _FAILS.pop(host, None)     # the host answers (a missing game, a refused request)
         raise
+    except (urllib.error.URLError, TimeoutError, OSError):
+        _FAILS[host] = _FAILS.get(host, 0) + 1
+        if _FAILS[host] >= DOWN_AFTER:
+            _DOWN.add(host)
+        raise
+    _FAILS.pop(host, None)
     return data
 
 
