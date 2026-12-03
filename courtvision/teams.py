@@ -53,6 +53,7 @@ import cv2
 import numpy as np
 import pandas as pd
 from sklearn.cluster import KMeans
+from tqdm.auto import tqdm
 
 L_WEIGHT = 0.5                      # lightness weight in the colour space (shading matters less than hue)
 TORSO = (0.16, 0.50, 0.25, 0.75)    # torso crop inside a player box: top, bottom, left, right (fractions)
@@ -246,7 +247,8 @@ def describe(frames: Union[dict, Iterable], tracks: pd.DataFrame, plan: dict[int
     vis = dict(zip(zip(people.frame.astype(int), people.track_id.astype(int)), 1 - box_occlusion(people)))
     rng = np.random.default_rng(seed)
     raw, floor, torso = {}, [], []
-    for f, img in (frames.items() if isinstance(frames, dict) else frames):
+    for f, img in tqdm(frames.items() if isinstance(frames, dict) else frames, total=len(want),
+                       desc="team colours (frames)", disable=len(want) < 500, mininterval=2):
         f = int(f)
         if f not in want or f not in by_frame:
             continue

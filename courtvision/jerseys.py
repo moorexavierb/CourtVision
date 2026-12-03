@@ -235,8 +235,10 @@ def read_numbers(frames_at: Callable[[list[int]], Union[dict, Iterable]], tracks
         by_frame: dict[int, list] = {}
         for f, t, b in jobs:
             by_frame.setdefault(f, []).append(b)
+        from tqdm.auto import tqdm
         frames = frames_at(todo)
-        for f, img in (frames.items() if isinstance(frames, dict) else frames):
+        for f, img in tqdm(frames.items() if isinstance(frames, dict) else frames, total=len(todo),
+                           desc="jersey numbers (frames)", disable=len(todo) < 200, mininterval=2):
             f = int(f)
             if f not in by_frame:
                 continue

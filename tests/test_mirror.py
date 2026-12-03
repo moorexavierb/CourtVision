@@ -208,3 +208,19 @@ def test_retries_a_host_that_answers_but_not_one_that_never_did(monkeypatch):
     assert "stats.nba.com" in pbp._DOWN and not replies
     with pytest.raises(ConnectionError):
         pbp._get(url, 1)
+
+
+def test_box_score_without_numbers_takes_them_from_the_game_roster_copy(tmp_path, copies):
+    """NBA Stats v2 box scores have no jerseyNum: the numbers worn that night come from the copy."""
+    v2 = {"resultSets": [{"name": "PlayerStats", "headers": ["PLAYER_ID", "TEAM_ABBREVIATION", "PLAYER_NAME",
+                                                            "START_POSITION", "MIN"],
+                          "rowSet": [[200768, "TOR", "Kyle Lowry", "G", "45:00"], [2548, "MIA", "Dwyane Wade", "G", "40:00"]]}]}
+    box = pbp.parse_boxscore(v2)
+    assert box.jersey.isna().all()
+    r = rosters.game_rosters({"away": "TOR", "home": "MIA"}, box, GID, None, None, True, tmp_path)
+    assert r.source == "game roster copy (ESPN, GitHub)" and r.player("TOR", "10")["name"] == "DeMar DeRozan"
+    assert any("no jersey numbers" in n for n in r.notes)
+    # the wrong game's copy (other teams) is not used: season rosters instead
+    r2 = rosters.game_rosters({"away": "GSW", "home": "POR"}, box.assign(team=["GSW", "POR"]), GID, None, None,
+                              True, tmp_path)
+    assert r2.source != "game roster copy (ESPN, GitHub)"
