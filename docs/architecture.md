@@ -157,8 +157,9 @@ jersey numbers catch them (below).
   A number is decided at posterior `min_posterior`: with a roster, one clear view; without, two
   (three for a one-digit number, which could also be 17 or 70).
 * **Rosters.** The teams are the score bug's team codes. Numbers from the game's box score
-  (`jerseyNum`, only when its teams are the bug's), else `roster_csv`, else NBA.com's
-  `commonteamroster` for the season (numbers at its end). The jersey team (0, 1) to NBA team: the
+  (`jerseyNum`, only when its teams are the bug's; else ESPN's roster for that game from the
+  GitHub copy, `mirror.box_json`), else `roster_csv`, else NBA.com's `commonteamroster` for the
+  season (numbers at its end; else ESPN's season roster from the copy). The jersey team (0, 1) to NBA team: the
   numbers read on each jersey against both rosters, both ways round (log-likelihood ratio at
   least 3), else the bug's baskets and matched made shots.
 * **One player or two.** Two tracks are compared by the log-likelihood ratio of one player (one
@@ -273,10 +274,16 @@ before the gap follows its own reads.
 game URL), an id in the file name, or a date and two teams in the file name (or the bug's team
 codes), looked up in the NBA Stats scoreboard (`GAMECODE` "20160619/CLEGSW"), NBA.com's games page for
 the date (`www.nba.com/games?date=…` links each game as `/game/<away>-vs-<home>-<id>`), or the
-NBA.com schedule. A host that does not answer is not asked again in that run. Sources, tried in order and cached as `pbp_<id>.json` in `output.cache_dir`: the NBA.com
-live data feed (`cdn.nba.com/static/json/liveData/playbyplay/playbyplay_<id>.json`) and NBA Stats
-`playbyplayv3` (stats.nba.com; blocks many cloud servers, so `game_state.pbp_file` takes a saved
-JSON of either). Both are normalised into one table; home and away follow from which score rose
+GitHub copy of ESPN's schedule with NBA.com ids, or the NBA.com schedule. stats.nba.com gets the
+headers Chrome sends from NBA.com's stats pages; a host that has answered is asked again after a
+timeout or a busy answer, and a host that fails three times in a row is not asked again in that
+run. Sources, tried in order and cached as `pbp_<id>.json` in `output.cache_dir`: the NBA.com
+live data feed (`cdn.nba.com/static/json/liveData/playbyplay/playbyplay_<id>.json`, recent
+seasons), NBA Stats `playbyplayv3` (stats.nba.com; blocks many cloud servers, Colab included),
+and a public copy of `playbyplayv3` on GitHub (`mirror.py`: shufinskiy/nba_data, one archive per
+season, kept in `cache_dir/nba_mirror/`; team actions get their team back). `game_state.pbp_file`
+takes a saved JSON of any of them. The box score falls back the same way to ESPN's game rosters
+(sportsdataverse/hoopR-nba-data, mapped to NBA.com person ids by its crosswalk). Both are normalised into one table; home and away follow from which score rose
 when a team scored. Each action is placed at the first run of samples where the decoded clock
 shows its period and time at display resolution (an action at 58.0 during a stoppage spans the
 stoppage). The bug's score is compared with the play-by-play's within ±3 s of game time (the bug

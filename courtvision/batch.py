@@ -185,15 +185,15 @@ def game_teams(*texts: str) -> list[str]:
 
 def scoreboard_reachable(timeout: float = 20) -> bool:
     """Whether a game-id source answers from this machine (NBA Stats does not answer some cloud
-    machines; NBA.com's games page is the second source), so a blocked lookup costs one wait, not
-    one per game."""
+    machines; NBA.com's games page and a GitHub copy of the schedule are the next sources), so a
+    blocked lookup costs one wait, not one per game."""
     from . import pbp
     try:
         if pbp.games_on(dt.date(2016, 6, 19), timeout):
             return True
     except Exception as e:  # noqa: BLE001
         log.info("game-id sources: %s", e)
-    log.warning("Neither stats.nba.com nor www.nba.com answered: game ids can't be looked up automatically")
+    log.warning("Neither NBA.com nor the GitHub copy of the schedule answered: game ids can't be looked up automatically")
     return False
 
 
@@ -299,7 +299,7 @@ def prepare(videos: list[Path], out_root: str | Path, n_videos: int = 3, seed: O
                     log.info("game id lookup failed: %s", e)
             g.game_id_source = (f"NBA scoreboard {g.date} {'/'.join(g.teams.split()[:2])}" if g.game_id else
                                 (f"no {'/'.join(g.teams.split()[:2])} game on the NBA scoreboard for {g.date}"
-                                 if reachable else "stats.nba.com and www.nba.com did not answer from this machine")
+                                 if reachable else "NBA.com and the GitHub schedule copy did not answer from this machine")
                                 + f"; paste the game's nba.com address (from {nba_games_page(g.date)}) "
                                   "into games.csv")
         elif not g.date:

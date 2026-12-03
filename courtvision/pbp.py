@@ -1,13 +1,17 @@
 """The game's official play-by-play from NBA.com, placed in the video by the game clock.
 
-Sources, both the NBA's own data, tried in order:
+Sources, tried in order:
 
 1. NBA.com live data feed, ``https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_<id>.json``
-   (the feed behind NBA.com game pages; a CDN, so it usually answers from Colab; recent seasons).
+   (the feed behind NBA.com game pages; a CDN, so it usually answers from Colab; recent seasons
+   only: older games answer 403).
 2. NBA Stats, ``https://stats.nba.com/stats/playbyplayv3?GameID=<id>`` (every season since
-   1996-97; the endpoint the ``nba_api`` package wraps; slow or blocked from some cloud machines).
+   1996-97; the endpoint the ``nba_api`` package wraps; blocked or stalled from many cloud
+   machines, Colab included).
+3. A public copy of NBA Stats' playbyplayv3 on GitHub (mirror.py), which answers from Colab.
 
-Or a JSON file saved from either (``pbp_file``), when neither answers. The game id is the
+Or a JSON file saved from any of them (``pbp_file``). The box score (players, the number each wore,
+starters) is tried the same way, the copy being ESPN's game rosters with NBA.com ids (mirror.py). The game id is the
 10-digit number at the end of the game's NBA.com address, e.g. https://www.nba.com/game/cle-vs-gsw-0041500407
 (00 + 4 for playoffs / 2 for regular season + the season's first year + the game number).
 
@@ -31,6 +35,7 @@ import gzip
 import json
 import logging
 import re
+import time
 import unicodedata
 import urllib.error
 import urllib.parse
@@ -53,11 +58,21 @@ GAMES_PAGE_URL = "https://www.nba.com/games?date={date}"
 GAME_LINK = re.compile(r"/game/([a-z]{3})-vs-([a-z]{3})-(00\d{8})")   # NBA.com game address: away-vs-home-id
 HEADERS = {   # what a browser on NBA.com sends; NBA Stats refuses requests without them
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
-                  "Chrome/131.0 Safari/537.36",
+                  "Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json, text/plain, */*", "Accept-Language": "en-US,en;q=0.9",
     "Accept-Encoding": "gzip", "Referer": "https://www.nba.com/", "Origin": "https://www.nba.com",
     "Connection": "keep-alive",
 }
+# stats.nba.com stalls requests that don't look like NBA.com's own pages calling it: these are the
+# headers Chrome sends from www.nba.com/stats (and the two x-nba-stats ones nba_api sends).
+STATS_HEADERS = {
+    **HEADERS, "Cache-Control": "no-cache", "Pragma": "no-cache",
+    "x-nba-stats-origin": "stats", "x-nba-stats-token": "true",
+    "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+    "Sec-Ch-Ua-Mobile": "?0", "Sec-Ch-Ua-Platform": '"Windows"',
+    "Sec-Fetch-Dest": "empty", "Sec-Fetch-Mode": "cors", "Sec-Fetch-Site": "same-site",
+}
+TIMEOUT = 45           # seconds per NBA.com request: stats.nba.com can take half a minute to answer
 PBP_COLUMNS = ["order", "period", "clock_s", "team", "side", "action", "sub_type", "made", "points",
                "score_away", "score_home", "player", "description",
                # who else took part, and more about the shot (empty where the source does not say)
@@ -107,31 +122,51 @@ def date_in_text(text: str) -> Optional[dt.date]:
 # A host that blocks this machine (stats.nba.com blocks many cloud servers) makes every request
 # wait for its timeout; after DOWN_AFTER failures in a row it is not asked again this session. One
 # slow answer is not enough: stats.nba.com sometimes takes longer than the timeout and then answers.
+# A host that has answered this session is asked again after a timeout or a busy answer (RETRIES);
+# one that never answered is not, so a blocked host costs DOWN_AFTER waits, not more.
 DOWN_AFTER = 3
+RETRIES = 2
+RETRY_WAIT = 3.0
+RETRY_STATUS = {429, 500, 502, 503, 504}
 _FAILS: dict[str, int] = {}
 _DOWN: set[str] = set()
+_ANSWERED: set[str] = set()
+
+
+def _headers(host: str) -> dict:
+    return STATS_HEADERS if host == "stats.nba.com" else HEADERS
 
 
 def _fetch(url: str, timeout: float, headers: Optional[dict] = None) -> bytes:
     host = urllib.parse.urlsplit(url).netloc
-    if host in _DOWN:
-        raise ConnectionError(f"{host} did not answer {DOWN_AFTER} requests in a row earlier")
-    req = urllib.request.Request(url, headers=headers or HEADERS)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            data = r.read()
-            if r.headers.get("Content-Encoding", "") == "gzip" or data[:2] == b"\x1f\x8b":
-                data = gzip.decompress(data)
-    except urllib.error.HTTPError:
-        _FAILS.pop(host, None)     # the host answers (a missing game, a refused request)
-        raise
-    except (urllib.error.URLError, TimeoutError, OSError):
-        _FAILS[host] = _FAILS.get(host, 0) + 1
-        if _FAILS[host] >= DOWN_AFTER:
-            _DOWN.add(host)
-        raise
-    _FAILS.pop(host, None)
-    return data
+    for attempt in range(RETRIES + 1):
+        if host in _DOWN:
+            raise ConnectionError(f"{host} did not answer {DOWN_AFTER} requests in a row earlier")
+        req = urllib.request.Request(url, headers=headers or _headers(host))
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                data = r.read()
+                if r.headers.get("Content-Encoding", "") == "gzip" or data[:2] == b"\x1f\x8b":
+                    data = gzip.decompress(data)
+        except urllib.error.HTTPError as e:
+            _FAILS.pop(host, None)     # the host answers (a missing game, a refused request)
+            _ANSWERED.add(host)
+            if e.code in RETRY_STATUS and attempt < RETRIES:
+                time.sleep(RETRY_WAIT * (attempt + 1))
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            _FAILS[host] = _FAILS.get(host, 0) + 1
+            if _FAILS[host] >= DOWN_AFTER:
+                _DOWN.add(host)
+            if host in _ANSWERED and host not in _DOWN and attempt < RETRIES:
+                time.sleep(RETRY_WAIT * (attempt + 1))
+                continue
+            raise
+        _FAILS.pop(host, None)
+        _ANSWERED.add(host)
+        return data
+    raise AssertionError("unreachable")
 
 
 def _get(url: str, timeout: float) -> dict:
@@ -148,9 +183,10 @@ def games_in_page(html: str) -> list[dict]:
     return out
 
 
-def games_on(date: dt.date, timeout: float = 20) -> list[dict]:
+def games_on(date: dt.date, timeout: float = 30) -> list[dict]:
     """[{game_id, away, home}] of every NBA game on a date: the NBA Stats scoreboard, then NBA.com's
-    games page for the date (its game addresses hold the ids), then the current season's schedule."""
+    games page for the date (its game addresses hold the ids), then the GitHub copy of ESPN's
+    schedule with NBA.com ids (mirror.py), then the current season's schedule."""
     try:
         js = _get(SCOREBOARD_URL.format(date=date.isoformat()), timeout)
         rs = {r["name"]: r for r in js["resultSets"]}["GameHeader"]
@@ -172,6 +208,13 @@ def games_on(date: dt.date, timeout: float = 20) -> list[dict]:
     except Exception as e:  # noqa: BLE001
         log.info("NBA.com games page for %s: %s", date, e)
     try:
+        from . import mirror
+        out = mirror.games_on(date)
+        if out:
+            return out
+    except Exception as e:  # noqa: BLE001
+        log.info("schedule copy for %s: %s", date, e)
+    try:
         js = _get(SCHEDULE_URL, timeout)
         out = []
         for day in js["leagueSchedule"]["gameDates"]:
@@ -185,7 +228,7 @@ def games_on(date: dt.date, timeout: float = 20) -> list[dict]:
     return []
 
 
-def find_game_id(date: dt.date, teams: list[str], timeout: float = 20) -> Optional[str]:
+def find_game_id(date: dt.date, teams: list[str], timeout: float = 30) -> Optional[str]:
     """The id of the game between these teams (NBA.com tricodes) on this date (or a day either side,
     for dates written in another time zone)."""
     want = {TEAM_ALIASES.get(t, t) for t in teams}
@@ -198,7 +241,7 @@ def find_game_id(date: dt.date, teams: list[str], timeout: float = 20) -> Option
 
 
 def resolve_game_id(setting, video_name: str, bug_teams: Optional[list[str]] = None,
-                    timeout: float = 20, date=None) -> tuple[Optional[str], str]:
+                    timeout: float = 30, date=None) -> tuple[Optional[str], str]:
     """(game id, how it was found). In order: the setting (an id or NBA.com game address), an id
     in the file name, or the date (given, else from the file name) plus the teams (from the bug or
     the name) looked up on the NBA's scoreboard."""
@@ -225,11 +268,12 @@ def resolve_game_id(setting, video_name: str, bug_teams: Optional[list[str]] = N
 
 # --------------------------------------------------------------------------- fetch and normalise
 
-def fetch(game_id: str, cache_dir: Optional[str | Path] = None, timeout: float = 30,
+def fetch(game_id: str, cache_dir: Optional[str | Path] = None, timeout: float = TIMEOUT,
           pbp_file: Optional[str | Path] = None, roster: Optional[pd.DataFrame] = None
           ) -> tuple[Optional[pd.DataFrame], str]:
     """(normalised play-by-play, source) or (None, reason). The raw JSON is kept in cache_dir so
     a re-run does not fetch again. roster: the box score's players (fetch_boxscore), for names."""
+    from . import mirror
     if pbp_file:
         return normalize(json.loads(Path(pbp_file).read_text()), roster), f"file {Path(pbp_file).name}"
     cache = Path(cache_dir) / f"pbp_{game_id}.json" if cache_dir else None
@@ -237,9 +281,12 @@ def fetch(game_id: str, cache_dir: Optional[str | Path] = None, timeout: float =
         js = json.loads(cache.read_text())
         return normalize(js, roster), js.get("_source", "cache")
     errors = []
-    for name, url in [("NBA.com live data", LIVE_URL), ("NBA Stats playbyplayv3", STATS_URL)]:
+    sources = [("NBA.com live data", lambda: _get(LIVE_URL.format(game_id=game_id), timeout)),
+               ("NBA Stats playbyplayv3", lambda: _get(STATS_URL.format(game_id=game_id), timeout)),
+               (mirror.PBP_SOURCE, lambda: mirror.pbp_json(game_id, cache_dir))]
+    for name, get in sources:
         try:
-            js = _get(url.format(game_id=game_id), timeout)
+            js = get()
             df = normalize(js, roster)
             if not len(df):
                 raise ValueError("no actions")
@@ -321,24 +368,28 @@ def parse_boxscore(js: dict) -> pd.DataFrame:
     return df.reset_index(drop=True)
 
 
-def fetch_boxscore(game_id: str, cache_dir: Optional[str | Path] = None, timeout: float = 30,
+def fetch_boxscore(game_id: str, cache_dir: Optional[str | Path] = None, timeout: float = TIMEOUT,
                    start: int = 0, end: int = 0) -> tuple[Optional[pd.DataFrame], str]:
     """(players, source) or (None, reason): the whole game's box score, or (start, end in tenths of a
-    second of game time from the opening tip) only who played in that range. Cached like the
-    play-by-play."""
+    second of game time from the opening tip) only who played in that range (NBA Stats only).
+    Cached like the play-by-play. The whole game's falls back to ESPN's game rosters (mirror.py)."""
+    from . import mirror
     ranged = bool(start or end)
     name = f"box_{game_id}" + (f"_{start}_{end}" if ranged else "") + ".json"
     cache = Path(cache_dir) / name if cache_dir else None
     if cache is not None and cache.exists():
         js = json.loads(cache.read_text())
         return parse_boxscore(js), js.get("_source", "cache")
-    sources = [("NBA Stats boxscoretraditionalv3", BOX_V3_URL), ("NBA Stats boxscoretraditionalv2", BOX_V2_URL)]
+    nba = lambda url: lambda: _get(url.format(game_id=game_id, start=start, end=end,
+                                              range_type=2 if ranged else 0), timeout)
+    sources = [("NBA Stats boxscoretraditionalv3", nba(BOX_V3_URL)), ("NBA Stats boxscoretraditionalv2", nba(BOX_V2_URL))]
     if not ranged:
-        sources = [("NBA.com live data", BOX_LIVE_URL)] + sources
+        sources = ([("NBA.com live data", nba(BOX_LIVE_URL))] + sources
+                   + [(mirror.BOX_SOURCE, lambda: mirror.box_json(game_id, cache_dir))])
     errors = []
-    for src, url in sources:
+    for src, get in sources:
         try:
-            js = _get(url.format(game_id=game_id, start=start, end=end, range_type=2 if ranged else 0), timeout)
+            js = get()
             df = parse_boxscore(js)
             if not len(df):
                 raise ValueError("no players")
@@ -356,7 +407,7 @@ def period_start_tenths(period: int) -> int:
     return 7200 * (period - 1) if period <= 4 else 4 * 7200 + 3000 * (period - 5)
 
 
-def starters_from_box(df: pd.DataFrame, period: int, cache_dir=None, timeout: float = 30
+def starters_from_box(df: pd.DataFrame, period: int, cache_dir=None, timeout: float = TIMEOUT
                       ) -> tuple[Optional[dict], str]:
     """({tricode: [5 ids]}, source) for a period from the box score over its first seconds (until
     the first action with a later game clock, as pbpstats does), or (None, why)."""
@@ -615,14 +666,14 @@ def home_away(df: pd.DataFrame) -> dict[str, str]:
     d_home = df.score_home.diff().fillna(df.score_home)
     d_away = df.score_away.diff().fillna(df.score_away)
     for t, dh, da, p in zip(df.team, d_home, d_away, df.points):
-        if t and p:
+        if isinstance(t, str) and t and p:
             if dh > 0 and da == 0:
                 votes.setdefault(t, []).append("home")
             elif da > 0 and dh == 0:
                 votes.setdefault(t, []).append("away")
     if "location" in df:
         for t, loc in zip(df.team, df.location):
-            if t and loc in ("h", "v"):
+            if isinstance(t, str) and t and loc in ("h", "v"):
                 votes.setdefault(t, []).append("home" if loc == "h" else "away")
     out = {t: max(set(v), key=v.count) for t, v in votes.items()}
     if len(out) == 1:   # one team never scored: the other is the other side
