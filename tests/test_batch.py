@@ -159,7 +159,8 @@ def test_run_all_resumes_and_survives_a_failure(tmp_path, monkeypatch):
 
 def test_game_ids_come_from_nba_com_when_stats_is_blocked(tmp_path, monkeypatch):
     """stats.nba.com does not answer some cloud machines: the games page on www.nba.com links each
-    game as /game/<away>-vs-<home>-<id>, and a host that timed out is not asked again."""
+    game as /game/<away>-vs-<home>-<id>, and a host that timed out three times in a row is not asked
+    again."""
     import urllib.error
     from courtvision import pbp
     html = ('<a href="/game/bos-vs-lal-0040900407">Game 7</a><a href="/game/bos-vs-lal-0040900407/box-score">'
@@ -189,10 +190,11 @@ def test_game_ids_come_from_nba_com_when_stats_is_blocked(tmp_path, monkeypatch)
             raise urllib.error.URLError(TimeoutError("timed out"))
         return Reply(html.encode() if "date=2010-06-17" in req.full_url else b"<html></html>")
     monkeypatch.setattr(pbp, "_DOWN", set())
+    monkeypatch.setattr(pbp, "_FAILS", {})
     monkeypatch.setattr(pbp.urllib.request, "urlopen", urlopen)
-    assert pbp.find_game_id(dt.date(2010, 6, 17), ["LAL", "BOS"]) == "0040900407"
-    assert pbp.find_game_id(dt.date(2010, 6, 17), ["LAL", "BOS"]) == "0040900407"
-    assert sum("stats.nba.com" in u for u in asked) == 1          # timed out once, then skipped
+    for _ in range(pbp.DOWN_AFTER + 2):
+        assert pbp.find_game_id(dt.date(2010, 6, 17), ["LAL", "BOS"]) == "0040900407"
+    assert sum("stats.nba.com" in u for u in asked) == pbp.DOWN_AFTER   # then skipped
     assert batch.scoreboard_reachable() is False                  # 2016-06-19: no game in our fake page
     monkeypatch.setattr(batch, "scoreboard_reachable", lambda timeout=20: True)
     video = _video(tmp_path / "Celtics vs Lakers Game 7 2010 NBA Finals.mp4")
@@ -434,6 +436,77 @@ def test_run_processes_every_other_frame_in_pieces_and_resumes(tmp_path, monkeyp
     pipeline.render(r, video, tmp_path / "marked.mp4", cfg)
     fps, n, _ = video_info(tmp_path / "marked.mp4")
     assert abs(fps - 30.0) < 0.01 and n == N
+
+
+def test_one_slow_answer_does_not_cut_a_host_off(monkeypatch):
+    """stats.nba.com sometimes times out and then answers: the play-by-play must still be asked for
+    after a slow box score (one timeout cost a game its play-by-play)."""
+    import urllib.error
+    from courtvision import pbp
+    replies = iter(["timeout", "ok", "timeout", "timeout", "ok"])
+
+    class Reply:
+        headers = {}
+
+        def read(self):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def urlopen(req, timeout):
+        if next(replies) == "timeout":
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        return Reply()
+    monkeypatch.setattr(pbp, "_DOWN", set())
+    monkeypatch.setattr(pbp, "_FAILS", {})
+    monkeypatch.setattr(pbp.urllib.request, "urlopen", urlopen)
+    url = "https://stats.nba.com/stats/x"
+    with pytest.raises(urllib.error.URLError):
+        pbp._get(url, 1)
+    assert pbp._get(url, 1) == {}                      # answered after one timeout
+    for _ in range(2):
+        with pytest.raises(urllib.error.URLError):
+            pbp._get(url, 1)
+    assert pbp._get(url, 1) == {} and not pbp._DOWN    # two in a row is still not "down"
+
+
+def test_run_all_writes_each_game_to_its_own_data_folder(tmp_path, monkeypatch, broadcast_cam):
+    """The real pipeline through run_all: the tables land in data/<game>/ (where the workbook and
+    notebook 00 read them), not in a subfolder named after the video."""
+    from test_pipeline import N, scene
+    from courtvision import detect
+    from courtvision.config import Config
+
+    P, *_, size = broadcast_cam
+    dets, kps = scene(P)
+    (tmp_path / "games").mkdir()
+    video = _encoded_video(tmp_path / "games" / "01_lowry_wade_duel_in_thrilling_ecsf_game_3.mp4", N, size, fps=30.0)
+
+    def fake_objects(frames, model, cfg, device=None, total=None):
+        rows = [dets[dets.frame == _raw_index(img)].assign(frame=i) for i, img in enumerate(frames)]
+        return pd.concat(rows, ignore_index=True) if rows else dets.iloc[:0]
+
+    def fake_keypoints(frames, model, cfg, device=None, batch_size=16, total=None):
+        out = [kps[_raw_index(img)] for img in frames]
+        return np.stack(out) if out else np.zeros((0, 18, 3))
+    monkeypatch.setattr(detect, "detect_objects", fake_objects)
+    monkeypatch.setattr(detect, "detect_keypoints", fake_keypoints)
+    cfg = Config.load(None, output={"cache_dir": str(tmp_path / "stubs"), "write_video": False},
+                      game_state={"enabled": False})
+    out = tmp_path / "out"
+    games = batch.prepare([video], out, n_videos=0, youtube=False, lookup_ids=False)
+    games[0].label = "2016-05-07 TOR vs MIA"
+    last_game, result = batch.run_all(games, cfg, out, only=batch.pick(games, "Lowry"), min_free_gb=0)
+    assert games[0].status == "done", games[0].error
+    data = out / "data" / "2016-05-07 TOR vs MIA"
+    for name in ("tracking.parquet", "tracking_wide.csv", "events.csv", "diagnostics.json"):
+        assert (data / name).exists(), name
+    assert not [p for p in data.iterdir() if p.is_dir()]
+    assert (out / "2016-05-07 TOR vs MIA.xlsx").exists() and result is not None
 
 
 def test_half_precision_uses_the_argument_this_ultralytics_knows(monkeypatch):

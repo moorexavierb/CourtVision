@@ -414,7 +414,10 @@ def run_one(g: Game, cfg, out_root: Path, render: bool):
     c.game_state.date = g.date or c.game_state.date      # with the bug's team codes, finds the game id
     data = out_root / "data" / g.label
     t0 = time.time()
-    result = pipeline.run(g.path, c, data)
+    # pipeline.run(video, cfg, folder) writes to folder/<video name>/; the workbook and notebook 00
+    # read data/<game>/ itself, so write there.
+    result = pipeline.run(g.path, c, write_outputs=False)
+    pipeline.write(result, g.path, data, c)
     g.official = official_check(result.diagnostics)
     write_workbook(data, out_root / f"{g.label}.xlsx", g.info(), c.output.hz)
     g.excel = f"{g.label}.xlsx"
