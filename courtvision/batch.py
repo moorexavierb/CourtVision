@@ -427,17 +427,41 @@ def run_one(g: Game, cfg, out_root: Path, render: bool):
     return result
 
 
+def pick(games: list[Game], which=None) -> list[Game]:
+    """The games to run: every game (which None), the game in that row of the table (an int, 0 =
+    first), or the one game whose name, title, file name or date contains the text (any case)."""
+    if which is None or (isinstance(which, str) and not which.strip()):
+        return list(games)
+    if isinstance(which, int) and not isinstance(which, bool):
+        if not -len(games) <= which < len(games):
+            raise ValueError(f"ONLY_GAME={which}: the table has rows 0 to {len(games) - 1}")
+        return [games[which]]
+    w = str(which).strip().lower()
+    hits = [g for g in games if any(w in str(v or "").lower() for v in (g.label, g.title, g.file, g.date))]
+    if len(hits) > 1:                          # a second upload of the same game doesn't count
+        hits = [g for g in hits if g.status != "duplicate"] or hits
+    if len(hits) != 1:
+        names = "; ".join(g.label for g in hits) if hits else "none"
+        raise ValueError(f"ONLY_GAME={which!r} matches {len(hits)} games ({names}): "
+                         "use more of the name, or the game's row number in the table")
+    return hits
+
+
 def run_all(games: list[Game], cfg, out_root: str | Path, min_free_gb: float = 4.0, keep_last: bool = True,
-            stop_after: Optional[int] = None):
-    """Every game not done yet, in order; finished ones are skipped, so after a disconnect the same
-    call carries on (model passes resume from their last saved piece). A game that fails is noted
-    in games.csv (error) and the next one starts; a rerun tries it again. Stops before a game when
-    the output drive has less than min_free_gb free. Returns (the last game run, its Result), or
-    (None, None) when nothing ran."""
+            stop_after: Optional[int] = None, only: Optional[list[Game]] = None):
+    """Every game not done yet, in order (or only the games in `only`, see pick); finished ones
+    are skipped, so after a disconnect the same call carries on (model passes resume from their
+    last saved piece). A game that fails is noted in games.csv (error) and the next one starts; a
+    rerun tries it again. Stops before a game when the output drive has less than min_free_gb free.
+    games.csv keeps every game. Returns (the last game run, its Result), or (None, None) when
+    nothing ran."""
     out_root = Path(out_root)
     last, last_game = None, None
     ran = 0
+    chosen = None if only is None else {g.file for g in only}
     for i, g in enumerate(games):
+        if chosen is not None and g.file not in chosen:
+            continue
         if g.status == "duplicate":
             print(f"[{i + 1}/{len(games)}] {g.file}: skipped, {g.error}")
             continue
