@@ -14,7 +14,11 @@ video's title or file name, which can be wrong or name players instead of teams.
    traded or changing number mid-season). Filtered to the bug's teams and the game's date.
 3. **NBA Stats team rosters** (``commonteamroster``) for the bug's teams and the game's season
    (from the game id or the date): the numbers at the end of that season, so a player traded or
-   renumbered mid-season can be missing or wrong (``source`` says which was used).
+   renumbered mid-season can be missing or wrong (``source`` says which was used). When
+   stats.nba.com does not answer (Colab), ESPN's season rosters from a GitHub copy (mirror.py).
+
+The box score in 1. also falls back to a GitHub copy: ESPN's roster for that game, with the number
+each player wore that night and NBA.com person ids (mirror.box_json).
 
 Without a date the season is unknown and only the box score can help. Without the bug's teams
 (SportsMOT clips, a broadcast without a score bug) the box score's teams are used when the game id
@@ -205,10 +209,14 @@ def parse_team_roster(js: dict, team: str) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=ROSTER_COLUMNS)
 
 
-def fetch_team_roster(team: str, season: int, cache_dir=None, timeout: float = 30) -> tuple[Optional[pd.DataFrame], str]:
-    """(roster, source) or (None, why) for a team (tricode) and season (its first year). Cached."""
-    from .pbp import _get
-    tid = TEAM_IDS.get(TEAM_ALIASES.get(team, team))
+def fetch_team_roster(team: str, season: int, cache_dir=None, timeout: Optional[float] = None
+                      ) -> tuple[Optional[pd.DataFrame], str]:
+    """(roster, source) or (None, why) for a team (tricode) and season (its first year): NBA Stats,
+    else the GitHub copy of ESPN's season rosters with NBA.com ids (mirror.py). Cached."""
+    from . import mirror
+    from .pbp import TIMEOUT, _get
+    team = TEAM_ALIASES.get(team, team)
+    tid = TEAM_IDS.get(team)
     if tid is None:
         return None, f"no NBA.com team id for {team}"
     name = f"roster_{team}_{season}.json"
@@ -216,12 +224,19 @@ def fetch_team_roster(team: str, season: int, cache_dir=None, timeout: float = 3
     if cache is not None and cache.exists():
         return parse_team_roster(json.loads(cache.read_text()), team), "cache"
     try:
-        js = _get(ROSTER_URL.format(season=season_label(season), team_id=tid), timeout)
-    except Exception as e:  # noqa: BLE001 - blocked, slow or refused: no season roster
-        return None, f"NBA Stats commonteamroster: {type(e).__name__} {e}"[:200]
-    df = parse_team_roster(js, team)
-    if not len(df):
-        return None, "NBA Stats commonteamroster: no players"
+        js = _get(ROSTER_URL.format(season=season_label(season), team_id=tid), timeout or TIMEOUT)
+        df = parse_team_roster(js, team)
+        if not len(df):
+            raise ValueError("no players")
+    except Exception as e:  # noqa: BLE001 - blocked, slow or refused: try the copy
+        why = f"NBA Stats commonteamroster: {type(e).__name__} {e}"[:200]
+        try:
+            df = mirror.season_roster(team, season, cache_dir)
+        except Exception as e2:  # noqa: BLE001
+            return None, f"{why}; season roster copy: {type(e2).__name__} {e2}"[:400]
+        if not len(df):
+            return None, f"{why}; season roster copy: no players"
+        return df, "season roster copy (ESPN, GitHub)"
     if cache is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(js))
@@ -268,16 +283,19 @@ def game_rosters(bug_sides: dict, box: Optional[pd.DataFrame], game_id: Optional
             return Rosters(t, teams, f"roster file {Path(roster_csv).name} ({how})", notes)
         notes.append(f"roster file {Path(roster_csv).name}: no rows for {'/'.join(teams.values())} ({how})")
     if season_rosters and season is not None:
-        parts = []
+        parts, srcs = [], []
         for side, team in teams.items():
             t, src = fetch_team_roster(team, season, cache_dir)
             if t is None:
                 notes.append(f"{team} {season_label(season)} roster: {src}")
                 continue
             parts.append(t.assign(side=side))
+            srcs.append(src)
         if parts:
+            what = ("NBA Stats season rosters" if all(s in ("NBA Stats commonteamroster", "cache") for s in srcs)
+                    else "season rosters (" + ", ".join(dict.fromkeys(srcs)) + ")")
             return Rosters(pd.concat(parts, ignore_index=True)[ROSTER_COLUMNS], teams,
-                           f"NBA Stats season rosters {season_label(season)} (numbers at the season's end)", notes)
+                           f"{what} {season_label(season)} (numbers at the season's end)", notes)
     elif season is None:
         notes.append("no game date or game id: the season, and so the rosters, are unknown")
     return Rosters(pd.DataFrame(columns=ROSTER_COLUMNS), teams, "none", notes)

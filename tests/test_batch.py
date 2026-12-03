@@ -463,6 +463,7 @@ def test_one_slow_answer_does_not_cut_a_host_off(monkeypatch):
         return Reply()
     monkeypatch.setattr(pbp, "_DOWN", set())
     monkeypatch.setattr(pbp, "_FAILS", {})
+    monkeypatch.setattr(pbp, "RETRIES", 0)            # count single requests (retries: test_mirror.py)
     monkeypatch.setattr(pbp.urllib.request, "urlopen", urlopen)
     url = "https://stats.nba.com/stats/x"
     with pytest.raises(urllib.error.URLError):

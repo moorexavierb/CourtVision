@@ -29,3 +29,19 @@ def floor_homography(P):
     G = P[:, [0, 1, 3]]
     H = np.linalg.inv(G)
     return H / H[2, 2]
+
+
+@pytest.fixture(autouse=True)
+def _offline_nba(monkeypatch):
+    """Tests never reach NBA.com or GitHub: the GitHub copies (mirror.py) are off unless a test
+    serves them, the hosts' answered / down bookkeeping starts empty, and retries don't wait."""
+    from courtvision import mirror, pbp
+
+    def off(url, cache_dir=None, timeout=None):
+        raise ConnectionError("no network in tests")
+    monkeypatch.setattr(mirror, "_download", off)
+    monkeypatch.setattr(mirror, "_MEMO", {})
+    monkeypatch.setattr(pbp, "_DOWN", set())
+    monkeypatch.setattr(pbp, "_FAILS", {})
+    monkeypatch.setattr(pbp, "_ANSWERED", set())
+    monkeypatch.setattr(pbp, "RETRY_WAIT", 0.0)

@@ -54,7 +54,11 @@ bug is hidden (a replay), except values the bug shows the same on both sides of 
 When the game is known (`game_state.game_id`: an NBA.com game id or game URL; or found from a date
 and the teams in the file name, e.g. `2016-06-19_CLE_GSW.mp4`), the official **play-by-play** is
 fetched from NBA.com (the [live data feed](https://cdn.nba.com/static/json/liveData/playbyplay/playbyplay_0041500407.json),
-or NBA Stats `playbyplayv3`) and placed in the video by the game clock. It checks the score read
+or NBA Stats `playbyplayv3`) and placed in the video by the game clock. stats.nba.com does not
+answer from Colab and the live feed only has recent seasons, so when neither answers the same
+`playbyplayv3` rows come from a public copy on GitHub ([shufinskiy/nba_data](https://github.com/shufinskiy/nba_data)),
+and the players with the number each wore that night from ESPN's game rosters
+([sportsdataverse/hoopR-nba-data](https://github.com/sportsdataverse/hoopR-nba-data), with NBA.com ids). It checks the score read
 from the bug (and fills it where the bug was unreadable), tells which side of the bug is home, adds
 every timeout to `events.csv`, and counts timeouts left under the [2017-18 timeout rules](https://pr.nba.com/nba-rules-changes-2017-18/)
 (seven per game, at most four in the fourth quarter and two after its 3:00 mark, two per
