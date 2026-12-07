@@ -554,3 +554,45 @@ def test_one_game_only(tmp_path, monkeypatch):
     assert ran == [(paths[1].name, False)] and last_game is games[1] and result == "result"
     table = pd.read_csv(out / "games.csv", dtype=str, keep_default_na=False)
     assert list(table.status) == ["to do", "done", "to do"]
+
+
+def test_tracking_sheet_leaves_out_empty_samples_and_names_each_slot(tmp_path):
+    """The workbook's Tracking 10 Hz sheet: samples with nobody and no ball on the court (pregame,
+    ads, replays) are left out, each slot gets its player's name and jersey number next to its id
+    ("00" stays "00"), and EXCEL_ONLY in notebook 00 rewrites the workbook from data/<game>/ alone."""
+    import openpyxl
+    from courtvision.excel import tracking_sheet
+    wide = pd.DataFrame({"sample": [0, 1, 2, 3], "time_s": [0.0, 0.1, 0.2, 0.3], "frame": [0, 3, 6, 9],
+                         "period": [None, 1, 1, 1],
+                         "a1_id": [None, 7.0, 7.0, None], "a1_x_m": [None, 1.0, 1.1, None],
+                         "b1_id": [None, None, 9.0, None], "b1_x_m": [None, None, 5.0, None],
+                         "ball_x_m": [None, None, None, 3.0]})
+    names = pd.DataFrame({"player_id": [7, 9], "player_name": ["K. Lowry", None], "jersey_number": ["00", None]})
+    t = tracking_sheet(wide, names)
+    assert t["sample"].tolist() == [1, 2, 3]                       # sample 0: nothing on the court
+    assert list(t.columns[3:9]) == ["period", "a1_id", "a1_name", "a1_number", "a1_x_m", "b1_id"]
+    assert t.a1_name.tolist()[:2] == ["K. Lowry", "K. Lowry"] and t.a1_number.tolist()[:2] == ["00", "00"]
+    assert t.a1_name.isna().iloc[2] and t.a1_number.isna().iloc[2]
+    assert t.b1_name.isna().all() and "b1_number" in t.columns
+    assert tracking_sheet(wide, None, tracked_only=False).equals(wide)
+
+    paths = [_video(tmp_path / f"01_{batch.slug(TITLE)}.mp4")]
+    out = tmp_path / "out"
+    games = batch.prepare(paths, out, n_videos=0, youtube=False, lookup_ids=False)
+    assert batch.rebuild_workbooks(games, out) == []               # no tables yet: skipped
+    data = out / "data" / games[0].label
+    data.mkdir(parents=True)
+    wide.to_csv(data / "tracking_wide.csv", index=False)
+    names.to_csv(data / "player_names.csv", index=False)
+    pd.DataFrame({"sample": [1, 2], "time_s": [0.1, 0.2], "object": ["player", "player"], "id": [7, 7],
+                  "team": ["Team A", "Team A"], "x_m": [1.0, 1.1], "y_m": [2.0, 2.0], "speed_mps": [1.0, 1.0],
+                  "has_ball": [False, True]}).to_parquet(data / "tracking.parquet", index=False)
+    (xlsx,) = batch.rebuild_workbooks(games, out)
+    assert xlsx == out / f"{games[0].label}.xlsx" and games[0].excel == xlsx.name
+    wb = openpyxl.load_workbook(xlsx, read_only=True)
+    rows = list(wb["Tracking 10 Hz"].iter_rows(values_only=True))
+    assert len(rows) == 4 and rows[1][rows[0].index("a1_name")] == "K. Lowry" and rows[1][rows[0].index("a1_number")] == "00"
+    game = {r[0]: r[1] for r in wb["Game"].iter_rows(values_only=True) if r[0]}
+    assert game["Rows on the Tracking 10 Hz sheet"].startswith("3 of 4 samples")
+    players = list(wb["Players"].iter_rows(values_only=True))
+    assert players[1][players[0].index("jersey_number")] == "00"

@@ -5,9 +5,12 @@ Sheets:
 * **Game**: which game it is (title, date, teams, NBA.com game id), whether the official
   play-by-play was used and how well it matched, how complete the data is, the stage check from
   diagnostics.json, and a guide to the columns.
-* **Tracking 10 Hz**: tracking_wide.csv, one row per sample (0.1 s): game state (period, game
-  clock, shot clock, score, timeouts), possession and events, the ball, and ten player slots
-  (a1..a5 Team A, b1..b5 Team B) with id, x, y, speed, acceleration and has_ball.
+* **Tracking 10 Hz**: tracking_wide.csv, one row per sample (0.1 s) where a player or the ball is on
+  the court: game state (period, game clock, shot clock, score, timeouts), possession and events,
+  the official play-by-play, ten player slots (a1..a5 Team A, b1..b5 Team B) with id, name, jersey
+  number, x, y, speed, acceleration and has_ball, and the ball. Samples with nothing on the court
+  (pregame, ads, replays, close-ups: about 40% of a broadcast) are left out, since their rows would
+  be blank but for the clock; tracking_wide.csv keeps every sample.
 * **Events**: possession changes, rebounds, shots (made, points, shooter), timeouts; each with the
   official action it matched (pbp_join.py): who, what, made, points.
 * **Players**: one row per player id: team, when seen, time tracked, distance, speeds, time on the
@@ -24,6 +27,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from pathlib import Path
 from typing import Optional
 
@@ -44,6 +48,9 @@ GUIDE = [
      "ball on the court; source: held (at the holder), flight (pass or shot), floor (loose)"),
     ("Tracking 10 Hz", "a1..a5, b1..b5 _id _x_m _y_m",
      "player slots: a = Team A, b = Team B; player id and court position in metres (x along the sideline 0-28.65, y across 0-15.24)"),
+    ("Tracking 10 Hz", "rows", "only the samples where a player or the ball is on the court (pregame, ads, replays and "
+     "close-ups are left out; tracking_wide.csv has every sample)"),
+    ("Tracking 10 Hz", "_name, _number", "the slot's player: name and jersey number (as on the Players sheet), where known"),
     ("Tracking 10 Hz", "_speed_mps, _accel_mps2, _has_ball",
      "speed (m/s), acceleration along the run (m/s², + speeding up), whether the player holds the ball"),
     ("Events", "event, cause, team, player_id", "possession_change (made_shot, defensive_rebound, steal_or_turnover), offensive_rebound, shot, timeout"),
@@ -114,6 +121,44 @@ def _sheet(wb, name: str, df: pd.DataFrame, freeze_cols: int = 0, widths: Option
             ws.write_row(a + k + 1, 0, row)
     if len(df):
         ws.autofilter(0, 0, n, len(df.columns) - 1)
+
+
+SLOT_ID = re.compile(r"^[abu]\d+_id$")
+
+
+def tracking_sheet(wide: pd.DataFrame, names: Optional[pd.DataFrame] = None, tracked_only: bool = True) -> pd.DataFrame:
+    """The Tracking 10 Hz sheet from tracking_wide.csv: each player slot's name and jersey number
+    (player_names.csv) right after its id, and, with tracked_only, only the samples where a player
+    or the ball is on the court (the others are blank but for the clock)."""
+    slots = [c for c in wide.columns if SLOT_ID.match(str(c))]
+    out = wide
+    if tracked_only:
+        placed = [c for c in slots + ["ball_x_m"] if c in out.columns]
+        if placed:
+            out = out[out[placed].notna().any(axis=1)]
+    if names is None or not len(names) or "player_id" not in names.columns or not slots:
+        return out.reset_index(drop=True)
+    ids = pd.to_numeric(names.player_id, errors="coerce")
+    known = names[ids.notna()]
+    ids = ids[ids.notna()].astype(int)
+    extra = {}
+    for col, field in (("player_name", "name"), ("jersey_number", "number")):
+        if col not in known.columns:
+            continue
+        m = {i: v for i, v in zip(ids, known[col]) if isinstance(v, str) and v.strip()}
+        if not m:
+            continue
+        for c in slots:
+            pid = pd.to_numeric(out[c], errors="coerce")
+            extra[c[:-2] + field] = [m.get(int(p)) if pd.notna(p) else None for p in pid]
+    if not extra:
+        return out.reset_index(drop=True)
+    order = []
+    for c in out.columns:
+        order.append(c)
+        if c in slots:
+            order += [k for k in (c[:-2] + "name", c[:-2] + "number") if k in extra]
+    return out.assign(**extra)[order].reset_index(drop=True)
 
 
 def player_summary(tracking: pd.DataFrame, hz: float = 10.0) -> pd.DataFrame:
@@ -228,10 +273,12 @@ def join_rows(j: dict) -> list[tuple]:
     return [(k, v) for k, v in rows if v is not None]
 
 
-def write_workbook(out_dir: str | Path, xlsx: str | Path, info: Optional[dict] = None, hz: float = 10.0) -> Path:
+def write_workbook(out_dir: str | Path, xlsx: str | Path, info: Optional[dict] = None, hz: float = 10.0,
+                   tracked_only: bool = True) -> Path:
     """The workbook for one game from its output folder. info: label, title, file, date, game_id,
-    game_id_source (batch.Game.info()). Written to a temporary name and renamed, so a workbook under
-    its final name is always complete."""
+    game_id_source (batch.Game.info()). tracked_only: the Tracking 10 Hz sheet leaves out samples
+    with nothing on the court (tracking_sheet). Written to a temporary name and renamed, so a
+    workbook under its final name is always complete."""
     import xlsxwriter
     out_dir, xlsx = Path(out_dir), Path(xlsx)
     info = info or {}
@@ -243,7 +290,9 @@ def write_workbook(out_dir: str | Path, xlsx: str | Path, info: Optional[dict] =
                                columns=["sample", "time_s", "object", "id", "team", "x_m", "y_m", "speed_mps", "has_ball"])
     pbp = _bools(pd.read_csv(out_dir / "pbp_aligned.csv", low_memory=False)) if (out_dir / "pbp_aligned.csv").exists() else None
     lineups = pd.read_csv(out_dir / "lineups.csv") if (out_dir / "lineups.csv").exists() else None
-    names = pd.read_csv(out_dir / "player_names.csv") if (out_dir / "player_names.csv").exists() else None
+    names = (pd.read_csv(out_dir / "player_names.csv", dtype={"jersey_number": str})   # "00" is not "0"
+             if (out_dir / "player_names.csv").exists() else None)
+    sheet = tracking_sheet(wide, names, tracked_only)
 
     xlsx.parent.mkdir(parents=True, exist_ok=True)
     tmp = xlsx.with_name(xlsx.stem + ".tmp.xlsx")
@@ -253,11 +302,17 @@ def write_workbook(out_dir: str | Path, xlsx: str | Path, info: Optional[dict] =
     bold = wb.add_format({"bold": True})
     ws.set_column(0, 0, 44)
     ws.set_column(1, 1, 110)
-    for i, (k, v) in enumerate(game_rows(info, diag, game)):
+    rows = game_rows(info, diag, game)
+    k = next((i for i, (key, _) in enumerate(rows) if key == "Samples (10 Hz)"), len(rows) - 1)
+    rows.insert(k + 1, ("Rows on the Tracking 10 Hz sheet",
+                        f"{len(sheet)} of {len(wide)} samples" + (" (those with a player or the ball on the court; "
+                                                                  "tracking_wide.csv has every sample)"
+                                                                  if tracked_only else "")))
+    for i, (k, v) in enumerate(rows):
         ws.write(i, 0, k, bold)
         if v is not None and not (isinstance(v, float) and math.isnan(v)):
             ws.write(i, 1, v if isinstance(v, (int, float, str)) else str(v))
-    _sheet(wb, "Tracking 10 Hz", wide, freeze_cols=2)
+    _sheet(wb, "Tracking 10 Hz", sheet, freeze_cols=2)
     _sheet(wb, "Events", _bools(events) if len(events) else events, widths={"pbp_description": 50})
     players = player_summary(tracking, hz)
     if names is not None and len(names):

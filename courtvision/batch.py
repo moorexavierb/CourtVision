@@ -430,6 +430,30 @@ def run_one(g: Game, cfg, out_root: Path, render: bool):
     return result
 
 
+def rebuild_workbooks(games: list[Game], out_root: str | Path, hz: float = 10.0,
+                      only: Optional[list[Game]] = None) -> list[Path]:
+    """Write the workbooks again from the tables already in data/<game>/ (after a change to
+    excel.py): no models, no analysis, a minute or two per game. Games without tables are skipped."""
+    from .excel import write_workbook
+    out_root = Path(out_root)
+    chosen = None if only is None else {g.file for g in only}
+    done = []
+    for g in games:
+        if (chosen is not None and g.file not in chosen) or g.status == "duplicate":
+            continue
+        data = out_root / "data" / g.label
+        if not (data / "tracking_wide.csv").exists():
+            print(f"{g.label}: no tables in data/{g.label} yet, skipped (run the game first)")
+            continue
+        t0 = time.time()
+        xlsx = write_workbook(data, out_root / f"{g.label}.xlsx", g.info(), hz)
+        g.excel = xlsx.name
+        print(f"{g.label}: wrote {xlsx.name} in {time.time() - t0:.0f} s", flush=True)
+        done.append(xlsx)
+    save_table(games, out_root)
+    return done
+
+
 def pick(games: list[Game], which=None) -> list[Game]:
     """The games to run: every game (which None), the game in that row of the table (an int, 0 =
     first), or the one game whose name, title, file name or date contains the text (any case)."""
